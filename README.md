@@ -62,6 +62,22 @@ bookmarked: true
 Your Markdown body here…
 ```
 
+## Documentation
+
+Developer documentation lives in [`docs/`](docs/README.md):
+
+1. [Getting Started](docs/getting-started.md): requirements, building, running, tests, installing on a device
+2. [Architecture](docs/architecture.md): targets, layers, data flow, key types
+3. [Notes & Storage](docs/storage-and-sync.md): file format, notes folder, iCloud, external changes
+4. [Editor](docs/editor.md): editor features and structure
+5. [Search & RAG](docs/search-and-rag.md): sidebar search, semantic index, embeddings service
+6. [MCP Server](docs/mcp-server.md): tools and client setup
+7. [Siri & Shortcuts](docs/app-intents.md): App Intents
+8. [Platforms](docs/platforms.md): macOS vs iOS/iPadOS
+9. [Testing](docs/testing.md): Swift Testing, suites, mocks
+10. [Contributing](docs/contributing.md): fork and pull request workflow, conventions
+11. [WebDAV Sync Guide](docs/webdav-sync-guide.md): planned WebDAV sync feature
+
 ## Tech Stack
 
 | Component | Library |
