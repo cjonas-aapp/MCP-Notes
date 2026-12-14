@@ -1,10 +1,46 @@
 import SwiftUI
 
+/// The sidebar column of `ContentView`'s `NavigationSplitView`: the note list, mode switcher,
+/// search field and "New Note" button. Shared by macOS and iOS.
+///
+/// ## Data source
+/// Reads ``NoteStore`` from the SwiftUI environment and binds the list selection directly to
+/// ``NoteStore/selectedNoteID``, which drives the editor in the detail column. Rows are
+/// ``NoteListItemView``s built from ``NoteMetadata`` only — no note body is held here.
+///
+/// ## Modes and search
+/// The list content is chosen by the ``SidebarMode`` toolbar control (`.all`, `.byTag`,
+/// `.favorites`). Search is **not** a mode: it is native `.searchable(text:)` state layered on
+/// top, independent of `mode`. Whenever the search text is non-empty the mode's content is
+/// replaced by up to three sections:
+/// - **Title** — case-insensitive filename match, computed synchronously in memory.
+/// - **Content** — body (or tag) match from ``NoteStore/searchNoteBodies(query:in:)``, debounced
+///   300 ms; it reads each candidate's body from disk one at a time and returns a precomputed
+///   ``SnippetBuilder/Match`` for the row. Title matches are excluded from the candidates.
+/// - **Related** — RAG semantic matches with a similarity score (macOS only, requires
+///   `ragEnabled` and a `.ready` indexing state); notes already shown in Title/Content are
+///   filtered out. Populated by `triggerSemanticSearch()`, which is currently not wired up.
+///
+/// Switching modes clears the search text and gives the `List` a new identity so it starts
+/// scrolled to the top.
+///
+/// ## Platform differences
+/// - iOS: mode switcher is a `ControlGroup`, search and "New Note" live in the bottom bar,
+///   rows get a leading swipe action to toggle favorites, and the selected row's accent
+///   background is painted manually (see `isRowSelected(_:)`).
+/// - macOS: mode switcher is a segmented `Picker`, there is a toolbar button that opens the
+///   `"wikilink-graph"` window (`WikilinkGraphView`, macOS-only), rows have a context menu (open in new
+///   window, toggle favorite, delete), and the toolbar items are hidden while the sidebar is
+///   collapsed (``isSidebarVisible``).
 struct SidebarView: View {
+    /// Single source of truth for notes, selection, tags and indexing state.
     @Environment(NoteStore.self) private var store
 #if os(macOS)
+    /// Opens the standalone note window (`WindowGroup(for: UUID.self)`) and the wikilink graph window.
     @Environment(\.openWindow) private var openWindow
 #endif
+    /// User preference (set in `RAGSettingsView` on macOS) gating the semantic "Related" section.
+    /// There is no UI to enable it on iOS, so it stays `false` there.
     @AppStorage("ragEnabled") private var ragEnabled = false
 
 #if os(macOS)
@@ -14,24 +50,36 @@ struct SidebarView: View {
     var isSidebarVisible: Bool = true
 #endif
 
+    /// Currently selected list mode. Changing it resets ``searchText`` and the list's scroll position.
     @State private var mode: SidebarMode = .all
+    /// Text bound to the native `.searchable` field. Non-empty text switches the list to search results.
     @State private var searchText: String = ""
+    /// Ranked RAG results (note id + cosine similarity) for the "Related" section.
     @State private var semanticResults: [(id: UUID, score: Float)] = []
+    /// In-flight debounced semantic search; cancelled whenever a new search starts.
     @State private var searchTask: Task<Void, Never>?
+    /// Results of the debounced "Content" search (body or tag matches).
     @State private var bodyMatches: [BodySearchMatch] = []
+    /// In-flight debounced content search; cancelled on every keystroke.
     @State private var contentSearchTask: Task<Void, Never>?
+    /// Tags whose disclosure groups are expanded in `.byTag` mode (all collapsed by default).
     @State private var expandedTags: Set<String> = []
+    /// Expansion state of the "No Tags" group in `.byTag` mode.
     @State private var noTagsExpanded: Bool = false
 
+    /// Whether the semantic index is ready to be queried (``NoteStore/indexingState`` is `.ready`).
     private var isRAGReady: Bool {
         if case .ready = store.indexingState { return true }
         return false
     }
 
+    /// ``semanticResults`` keyed by note id for score lookup. Currently unused.
     private var semanticScores: [UUID: Float] {
         Dictionary(uniqueKeysWithValues: semanticResults.map { ($0.id, $0.score) })
     }
 
+    /// Notes shown in the flat (non-search) list for the current ``mode``: all notes, or only
+    /// bookmarked ones for `.favorites`. (`.byTag` renders ``tagGroupedContent`` instead.)
     private var visibleNotes: [NoteMetadata] {
         switch mode {
         case .all:
@@ -92,6 +140,14 @@ struct SidebarView: View {
 
     // MARK: - Semantic search
 
+    /// Starts a 300 ms-debounced RAG query for the current ``searchText`` via
+    /// ``NoteStore/searchRanked(query:limit:)`` and stores the ranked results in ``semanticResults``.
+    ///
+    /// Cancels any previous semantic search. Clears the results immediately when RAG is disabled,
+    /// the index is not ready, or the search text is empty.
+    ///
+    /// - Note: Currently not called from anywhere in this view, so ``semanticResults`` stays
+    ///   empty and the "Related" section never appears.
     private func triggerSemanticSearch() {
         searchTask?.cancel()
         guard ragEnabled && isRAGReady && !searchText.isEmpty else {
@@ -110,6 +166,11 @@ struct SidebarView: View {
     /// (see `NoteStore.searchNoteBodies`) instead of scanning `store.notes` in memory, since
     /// notes no longer carry a body once loaded. Mirrors `triggerSemanticSearch`'s 300ms
     /// debounce so a fast typist doesn't trigger a disk read per keystroke.
+    ///
+    /// Notes that already match by title are excluded from the candidates, so each note appears
+    /// in at most one of the Title/Content sections. Results are discarded if the task was
+    /// cancelled while the scan was running.
+    /// - Parameter query: The new search text; an empty query clears ``bodyMatches`` immediately.
     private func triggerContentSearch(_ query: String) {
         contentSearchTask?.cancel()
         guard !query.isEmpty else { bodyMatches = []; return }
@@ -128,6 +189,10 @@ struct SidebarView: View {
 
     /// The separator line between two rows is shared: hiding it only on the selected
     /// row's own edge leaves the neighbor's edge still drawing it. Hide it from both sides.
+    /// - Parameters:
+    ///   - id: The row's note id.
+    ///   - ids: Ordered ids of all rows in the same section.
+    /// - Returns: Visibility for the row's top and bottom separator.
     private func rowSeparatorEdges(for id: UUID, in ids: [UUID]) -> (top: Visibility, bottom: Visibility) {
         guard let idx = ids.firstIndex(of: id) else { return (.visible, .visible) }
         let selected = store.selectedNoteID
@@ -142,6 +207,7 @@ struct SidebarView: View {
 
     /// macOS renders the accent-colored selection natively (see `.controlActiveState` above);
     /// iOS's plain/inset List selection is a dull gray, so paint it ourselves there.
+    /// - Returns: `true` only on iOS for the currently selected note; always `false` on macOS.
     private func isRowSelected(_ id: UUID) -> Bool {
 #if os(iOS)
         id == store.selectedNoteID
@@ -150,6 +216,8 @@ struct SidebarView: View {
 #endif
     }
 
+    /// Row background: an accent-colored rounded rectangle when `isRowSelected(_:)` is `true`
+    /// (iOS only), otherwise clear.
     @ViewBuilder
     private func rowBackground(for id: UUID) -> some View {
         if isRowSelected(id) {
@@ -167,6 +235,13 @@ struct SidebarView: View {
 
     /// Common list-row chrome: selection tag, shared-separator hiding and selection background.
     /// `ids` is the ordered list of rows in the same section, used to hide separators next to the selection.
+    ///
+    /// Also attaches the per-platform row actions: a full leading swipe to toggle the bookmark on
+    /// iOS; a context menu with "Open in New Window", favorite toggle and "Delete" on macOS.
+    /// - Parameters:
+    ///   - row: The row content, typically a ``NoteListItemView``.
+    ///   - id: The note id, used as the selection tag.
+    ///   - ids: Ordered ids of the rows in the same section.
     private func listRow<Row: View>(_ row: Row, id: UUID, in ids: [UUID]) -> some View {
         let edges = rowSeparatorEdges(for: id, in: ids)
         let base = row
@@ -205,11 +280,13 @@ struct SidebarView: View {
 #endif
     }
 
+    /// Notes whose filename contains ``searchText`` (case-insensitive) — the "Title" section.
     private var textSearchTitleMatches: [NoteMetadata] {
         let q = searchText.lowercased()
         return store.notes.filter { $0.filename.lowercased().contains(q) }
     }
 
+    /// Plain list of ``visibleNotes`` for `.all` and `.favorites`; supports swipe/edit-to-delete.
     @ViewBuilder
     private var flatContent: some View {
         let ids = visibleNotes.map(\.id)
@@ -221,6 +298,11 @@ struct SidebarView: View {
         }
     }
 
+    /// Search results shown whenever ``searchText`` is non-empty: "Title", "Content" and
+    /// "Related" sections, each omitted when empty and de-duplicated (a note appears in only one).
+    ///
+    /// The first visible section header carries the `"search-top"` id that the view scrolls to
+    /// on every search-text change.
     @ViewBuilder
     private var textSearchContent: some View {
         let titleMatches = textSearchTitleMatches
@@ -267,6 +349,7 @@ struct SidebarView: View {
         }
     }
 
+    /// A binding that maps a tag's disclosure-group expansion onto membership in ``expandedTags``.
     private func tagDisclosureBinding(for tag: String) -> Binding<Bool> {
         Binding(
             get: { expandedTags.contains(tag) },
@@ -277,6 +360,7 @@ struct SidebarView: View {
         )
     }
 
+    /// Disclosure-group header for `.byTag` mode: the tag title and a trailing note count.
     @ViewBuilder
     private func tagDisclosureLabel(_ title: String, count: Int) -> some View {
         HStack {
@@ -290,6 +374,8 @@ struct SidebarView: View {
         }
     }
 
+    /// `.byTag` mode: one collapsible group per tag in ``NoteStore/allTags`` (a note with several
+    /// tags appears in each of them), followed by a "No Tags" group for untagged notes.
     @ViewBuilder
     private var tagGroupedContent: some View {
         let untagged = store.notes.filter { $0.tags.isEmpty }
@@ -320,6 +406,8 @@ struct SidebarView: View {
 
     // MARK: - Toolbar
 #if os(iOS)
+    /// iOS toolbar: loading spinner (leading), ``SidebarMode`` `ControlGroup` (trailing), and a
+    /// bottom bar with the search field and the "New Note" button.
     @ToolbarContentBuilder
     private var sidebarToolbar: some ToolbarContent {
         if store.isLoading {
@@ -355,6 +443,7 @@ struct SidebarView: View {
         }
     }
 #else
+    /// macOS toolbar: the sidebar items, emitted only while ``isSidebarVisible`` is `true`.
     @ToolbarContentBuilder
     private var sidebarToolbar: some ToolbarContent {
         if isSidebarVisible {
@@ -362,6 +451,8 @@ struct SidebarView: View {
         }
     }
 
+    /// macOS sidebar toolbar items: loading spinner, segmented ``SidebarMode`` picker,
+    /// "Show Wikilink Graph" button (opens the `"wikilink-graph"` window) and "New Note".
     @ToolbarContentBuilder
     private var macSidebarToolbarItems: some ToolbarContent {
         if store.isLoading {

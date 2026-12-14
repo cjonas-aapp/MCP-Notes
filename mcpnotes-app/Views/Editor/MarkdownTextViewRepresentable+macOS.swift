@@ -1,17 +1,50 @@
 import SwiftUI
 
+/// Bridges the TextKit 2 Markdown text view into SwiftUI and hosts the ``FrontmatterView`` header
+/// inside its scrolling document.
+///
+/// **Platform:** macOS only. This file and `MarkdownTextViewRepresentable+iOS.swift` are mutually
+/// exclusive via platform filters in `project.pbxproj` and declare the same struct name and
+/// interface (`text`, `onTextChanged`, `onWikilinkTapped`, `notesDirectoryURL`, `formatProxy`,
+/// `header`), so ``MarkdownEditorView`` uses it without platform checks. The two implementations
+/// are at feature parity.
+///
+/// Produces an `NSScrollView` whose document view is a private `MarkdownTextView` (`NSTextView`
+/// subclass). The header is an `NSHostingView<FrontmatterView>` added as a subview of the text view,
+/// pinned to its top/leading/width; the text container reserves the header's height through an
+/// exclusion path (updated from the hosting view's frame-change notifications), so filename, tags
+/// and body scroll together.
+///
+/// Features: syntax highlighting via ``MarkdownHighlighter``, single-click navigation for
+/// `[[wikilinks]]` (via ``onWikilinkTapped``) and `[text](url)`/plain URLs (opened with
+/// `NSWorkspace`), list auto-continuation and renumbering, toolbar formatting via ``formatProxy``,
+/// image paste, inline `![[filename]]` previews, and per-code-block copy buttons.
 struct MarkdownTextViewRepresentable: NSViewRepresentable {
+    /// The Markdown body. Written on every user edit; external changes replace the text storage.
     @Binding var text: String
+    /// Called after every user edit (not for programmatic updates from SwiftUI).
     var onTextChanged: () -> Void
+    /// Called with the note name when a `[[wikilink]]` is clicked.
     var onWikilinkTapped: ((String) -> Void)?
+    /// Notes folder; enables image paste and inline `![[filename]]` previews when non-`nil`.
     var notesDirectoryURL: URL?
+    /// Proxy whose handlers are registered here so the toolbar can format the text.
     var formatProxy: TextFormatProxy?
+    /// Filename/tags header embedded at the top of the text view's document.
     var header: FrontmatterView
 
+    /// Creates the coordinator that acts as the text view's delegate and owns the highlighter.
     func makeCoordinator() -> Coordinator {
         Coordinator(text: $text, onTextChanged: onTextChanged)
     }
 
+    /// Builds the scroll view and configured `MarkdownTextView` (plain text, monospaced, no smart
+    /// substitutions, undo enabled, 16 pt line-fragment padding aligned with the header), registers
+    /// the ``TextFormatProxy`` handlers, loads and highlights the initial text, and embeds the
+    /// header hosting view with a frame-change observer that drives the exclusion path.
+    ///
+    /// Full document layout is intentionally *not* forced here — the container width isn't known
+    /// yet; `MarkdownTextView.layout()` does it once the real width arrives.
     func makeNSView(context: Context) -> NSScrollView {
         let scrollView = NSScrollView()
         scrollView.borderType = .noBorder
@@ -158,6 +191,10 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
         return scrollView
     }
 
+    /// Pushes new closures, header content and notes folder into the existing views. If ``text``
+    /// differs from the text view's string (e.g. the note was reloaded after an external change),
+    /// replaces the text storage — flagged with `isUpdatingFromSwiftUI` so the delegate doesn't echo
+    /// it back as a user edit — and re-highlights.
     func updateNSView(_ nsView: NSScrollView, context: Context) {
         context.coordinator.onTextChanged = onTextChanged
         context.coordinator.headerHostingView?.rootView = header
@@ -182,22 +219,59 @@ struct MarkdownTextViewRepresentable: NSViewRepresentable {
 
 /// NSTextView subclass with markdown-aware behaviour: code block background drawing,
 /// pointing-hand cursor and click navigation for wikilinks and URLs, and list auto-continuation.
+///
+/// macOS only (the iOS file declares its own `UITextView`-based `MarkdownTextView`). TextKit 2
+/// only — there is no legacy `NSLayoutManager`, so APIs such as `sizeToFit()` that rely on it do
+/// not size the view.
+///
+/// ## Scrolling invariants (TextKit 2)
+/// Long notes exposed several scroll bugs; the fixes below must be preserved:
+/// - **Full layout once per open/resize:** ``ensureFullLayout()`` runs only when `bounds.width`
+///   changes (checked in ``layout()``) and is deferred with `DispatchQueue.main.async`; calling it
+///   synchronously can lock in a premature one-line width.
+/// - **Height floor:** ``setFrameSize(_:)`` clamps the height to ``fullDocumentHeight`` (which only
+///   ever grows) and ``minFrameHeight`` (keeps the last inline image preview from being clipped),
+///   because TextKit 2 later re-estimates its usage bounds from the viewport and NSTextView would
+///   shrink the frame.
+/// - **Viewport-scoped drawing:** ``drawBackground(in:)`` paints code-block backgrounds only for
+///   fragments inside `textViewportLayoutController.viewportRange`; never force-layout every code
+///   block per redraw.
+/// - **Tracking areas:** ``updateTrackingAreas()`` must remove previous tracking areas before adding
+///   a new one; AppKit calls it on every scroll.
 private final class MarkdownTextView: NSTextView {
+    /// Called with the note name when a `[[wikilink]]` is single-clicked.
     var onWikilinkTapped: ((String) -> Void)?
+    /// Notes folder used to save pasted images and resolve `![[filename]]` previews; both features
+    /// are disabled when `nil`.
     var notesDirectoryURL: URL?
+    /// Placeholder drawn when the document is empty.
     private let placeholderText = String(localized: "Start writing…")
+    /// View-space rects of all wikilinks, Markdown links and plain URLs, used to show the
+    /// pointing-hand cursor. Rebuilt by ``recomputeLinkRects()``.
     private var linkRects: [CGRect] = []
+    /// Full fenced code block ranges (including ``` lines); used for background drawing and copy
+    /// button placement. Set by the coordinator from ``MarkdownHighlighter/codeFenceFullRanges``.
     var codeBlockRanges: [NSRange] = []
+    /// Code block content ranges (excluding ``` lines), index-aligned with ``codeBlockRanges``;
+    /// the text copied by each copy button.
     var codeContentRanges: [NSRange] = []
+    /// Currently installed copy buttons, one per code block; tag = block index.
     private var copyButtons: [NSButton] = []
+    /// Currently installed inline image preview views.
     private var imageViews: [NSImageView] = []
+    /// Width at the last width-triggered layout pass; gates ``ensureFullLayout()`` to once per
+    /// width change.
     private var lastLayoutWidth: CGFloat = 0
+    /// Minimum frame height so the last inline image preview isn't clipped; reset and recomputed
+    /// by ``updateImagePreviews()``.
     private var minFrameHeight: CGFloat = 0
     /// The real full-document height, captured once by `ensureFullLayout()`. TextKit 2 doesn't
     /// durably remember that a full-document layout pass already happened: once normal scrolling
     /// drives its own viewport layout controller, it re-estimates `usageBoundsForTextContainer`
     /// from only what's currently prepared near the viewport, and NSTextView shrinks its frame to
     /// match — which is exactly the "scroll thumb grows while scrolling" bug this floor fixes.
+    ///
+    /// Invariant: only ever grows (never reset, even if the text gets shorter).
     private var fullDocumentHeight: CGFloat = 0
 
     /// Height of the hosted frontmatter header, reserved at the top of the text container via
@@ -210,6 +284,8 @@ private final class MarkdownTextView: NSTextView {
         }
     }
 
+    /// Sets the text container's exclusion path to a full-width rect of ``headerHeight`` at the
+    /// top, or clears it when the height is zero. Re-run when the height or view width changes.
     private func applyHeaderExclusion() {
         guard let container = textContainer else { return }
         guard headerHeight > 0 else {
@@ -220,6 +296,11 @@ private final class MarkdownTextView: NSTextView {
         container.exclusionPaths = [NSBezierPath(rect: NSRect(x: 0, y: 0, width: width, height: headerHeight))]
     }
 
+    /// Applies the height floor: the requested height is raised to at least ``minFrameHeight``
+    /// and ``fullDocumentHeight``.
+    ///
+    /// Prevents NSTextView from shrinking its frame to TextKit 2's viewport-only usage estimate
+    /// while scrolling (which made the scroller thumb grow) and from clipping the last image preview.
     override func setFrameSize(_ newSize: NSSize) {
         var s = newSize
         if minFrameHeight > 0 { s.height = max(s.height, minFrameHeight) }
@@ -227,6 +308,10 @@ private final class MarkdownTextView: NSTextView {
         super.setFrameSize(s)
     }
 
+    /// On a width change (> 1 pt) only: refreshes the header exclusion path, then — deferred one
+    /// run-loop turn via `DispatchQueue.main.async` — runs ``ensureFullLayout()``, repositions image
+    /// previews, and redraws. Doing this work synchronously, or on every layout pass, reintroduces
+    /// the premature-width and scrolling-cost bugs.
     override func layout() {
         super.layout()
         let w = bounds.width
@@ -255,6 +340,10 @@ private final class MarkdownTextView: NSTextView {
     /// least once — calling this any earlier lays out against a stale/zero width that TextKit
     /// then has to redo anyway. It's gated by the same width-change check as `layout()`'s other
     /// work, so it runs once per open/resize, not per scroll frame.
+    ///
+    /// Side effects: raises ``fullDocumentHeight`` to the measured height (never lowers it) and
+    /// sets the frame height directly, since `sizeToFit()` is a no-op without a legacy
+    /// `NSLayoutManager`.
     func ensureFullLayout() {
         guard let layoutManager = textLayoutManager,
               let contentStorage = textContentStorage else { return }
@@ -284,6 +373,9 @@ private final class MarkdownTextView: NSTextView {
     /// visible area — rather than looping over every code block in the whole document and
     /// force-laying-out each one on every single scroll-driven redraw, which used to be the
     /// cause of very high CPU usage while scrolling notes with many code blocks.
+    ///
+    /// Also draws the placeholder when the document is empty. Fragments are enumerated without
+    /// `.ensuresLayout`; enumeration stops at the dirty rect's bottom or the viewport's end.
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         if textStorage?.length == 0 {
@@ -359,6 +451,11 @@ private final class MarkdownTextView: NSTextView {
 
     // MARK: Copy buttons
 
+    /// Rebuilds the copy button for every code block in ``codeBlockRanges``, placed at the
+    /// top-right of each block. Each button's `tag` is the block index into ``codeContentRanges``.
+    ///
+    /// Forces layout (`.ensuresLayout`) of each code block's fragments to find its top edge, so it
+    /// is called after text changes (deferred by the coordinator), not on scroll.
     func updateCopyButtons() {
         copyButtons.forEach { $0.removeFromSuperview() }
         copyButtons = []
@@ -412,6 +509,8 @@ private final class MarkdownTextView: NSTextView {
         }
     }
 
+    /// Copies the code block content (without fence lines, trimmed of surrounding newlines) for the
+    /// sender's `tag` to the general pasteboard and plays the copy feedback animation.
     @objc private func copyCodeBlock(_ sender: NSButton) {
         let index = sender.tag
         guard index < codeContentRanges.count else { return }
@@ -425,6 +524,9 @@ private final class MarkdownTextView: NSTextView {
         animateCopyFeedback(on: sender)
     }
 
+    /// SF Symbol image at the copy button's 11 pt configuration.
+    /// - Parameter name: SF Symbol name (`doc.on.doc` or `checkmark`).
+    /// - Returns: The configured image, or `nil` if the symbol doesn't exist.
     private static func copyButtonImage(_ name: String) -> NSImage? {
         let symConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
         return NSImage(systemSymbolName: name, accessibilityDescription: "Copy code")?
@@ -472,6 +574,13 @@ private final class MarkdownTextView: NSTextView {
 
     // MARK: Image previews
 
+    /// Rebuilds inline previews for every `![[filename]]` image embed that resolves to an image in
+    /// ``notesDirectoryURL``.
+    ///
+    /// Removes all existing previews and `.paragraphStyle` attributes, scales each image to fit
+    /// the view (never upscaled), reserves vertical space below its line via paragraph spacing, and
+    /// adds `NSImageView`s on the next run-loop turn once layout reflects that spacing. Finally
+    /// updates ``minFrameHeight`` so the last preview isn't clipped by the height floor.
     func updateImagePreviews() {
         imageViews.forEach { $0.removeFromSuperview() }
         imageViews = []
@@ -593,6 +702,10 @@ private final class MarkdownTextView: NSTextView {
 
     // MARK: Cursor appearance
 
+    /// Replaces this view's tracking areas with a single `.inVisibleRect` mouse-moved area.
+    ///
+    /// Invariant: all previous tracking areas must be removed first — AppKit calls this on every
+    /// scroll, and accumulating areas caused progressively worse scroll freezes.
     override func updateTrackingAreas() {
         // AppKit calls this on every geometry change — including on every scroll, since an
         // `.inVisibleRect` tracking area must be re-evaluated as the visible rect moves. Without
@@ -610,6 +723,10 @@ private final class MarkdownTextView: NSTextView {
         ))
     }
 
+    /// Whether `view` is, or is nested inside, a text input (`NSTextField`/`NSText`) below this
+    /// text view — used to let header text fields keep their own I-beam cursor.
+    /// - Parameter view: The hit-tested view.
+    /// - Returns: `true` if a text input is found before reaching `self`.
     private func isTextInputView(_ view: NSView?) -> Bool {
         var v = view
         while let current = v, current !== self {
@@ -620,6 +737,7 @@ private final class MarkdownTextView: NSTextView {
     }
 
     // NSTextView's own cursorUpdate would otherwise re-apply the I-beam over the header.
+    /// Shows an arrow over non-text parts of the hosted header; defers to `NSTextView` elsewhere.
     override func cursorUpdate(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         if let header = subviews.first(where: { $0 is NSHostingView<FrontmatterView> }),
@@ -632,6 +750,8 @@ private final class MarkdownTextView: NSTextView {
         super.cursorUpdate(with: event)
     }
 
+    /// Picks the cursor for the pointer position: arrow over the header (except its text fields)
+    /// and copy buttons, pointing hand over links (``linkRects``), I-beam elsewhere.
     override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
         let point = convert(event.locationInWindow, from: nil)
@@ -653,6 +773,8 @@ private final class MarkdownTextView: NSTextView {
         }
     }
 
+    /// Rebuilds ``linkRects`` from the text segments of all wikilinks, Markdown links and plain
+    /// URLs. Called by the coordinator after each highlighting pass.
     func recomputeLinkRects() {
         guard let layoutManager = textLayoutManager,
               let contentStorage = textContentStorage,
@@ -693,6 +815,8 @@ private final class MarkdownTextView: NSTextView {
 
     // MARK: Paste image
 
+    /// Enables Paste when the pasteboard holds image data and a notes folder is set, even though
+    /// the plain-text view wouldn't accept images by default.
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         if item.action == #selector(paste(_:)), notesDirectoryURL != nil {
             let types = NSPasteboard.general.types ?? []
@@ -704,6 +828,10 @@ private final class MarkdownTextView: NSTextView {
         return super.validateUserInterfaceItem(item)
     }
 
+    /// Pastes an image as a file: writes it as `Pasted image <yyyyMMddHHmmss>[-n].png` into
+    /// ``notesDirectoryURL`` (uniquified) and inserts an `![[filename]]` embed at the selection
+    /// as an undoable user edit. Falls back to the normal text paste when there's no image, no notes
+    /// folder, or the write fails.
     override func paste(_ sender: Any?) {
         guard let notesDir = notesDirectoryURL,
               let pngData = Self.imagePNGData(from: .general) else {
@@ -735,6 +863,10 @@ private final class MarkdownTextView: NSTextView {
         }
     }
 
+    /// Extracts PNG data from the pasteboard, trying PNG, TIFF, an image file URL, then any
+    /// `NSImage`-readable content.
+    /// - Parameter pb: The pasteboard to read.
+    /// - Returns: PNG-encoded data, or `nil` if the pasteboard holds no image.
     private static func imagePNGData(from pb: NSPasteboard) -> Data? {
         // PNG direct
         if let data = pb.data(forType: .png) { return data }
@@ -763,6 +895,9 @@ private final class MarkdownTextView: NSTextView {
 
     // MARK: List continuation
 
+    /// Continues Markdown lists on Enter using ``MarkdownListContinuation/info(for:)``: on a list
+    /// item with content, inserts a newline followed by the next marker; on an empty item, removes
+    /// the marker instead (ending the list). Non-list lines get a plain newline.
     override func insertNewline(_ sender: Any?) {
         let sel = selectedRange()
         let nsStr = string as NSString
@@ -799,6 +934,11 @@ private final class MarkdownTextView: NSTextView {
 
     // MARK: Click navigation
 
+    /// Handles single-click link navigation after normal click handling has placed the caret.
+    ///
+    /// Only for a single click that leaves no selection (not a drag-select): a `[[wikilink]]` under
+    /// the caret calls ``onWikilinkTapped`` with the inner name; a `[text](url)` link or plain URL
+    /// is opened with `NSWorkspace`.
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
         // super runs a tracking loop, so by here the full click/drag is done.
@@ -846,14 +986,26 @@ private final class MarkdownTextView: NSTextView {
 // MARK: - Coordinator
 
 extension MarkdownTextViewRepresentable {
+    /// `NSTextViewDelegate` that syncs user edits back to SwiftUI and re-runs highlighting and the
+    /// derived link/code-block/image state after every change.
     final class Coordinator: NSObject, NSTextViewDelegate {
+        /// Binding to the representable's text; written on every user edit.
         var text: Binding<String>
+        /// Latest edit callback; refreshed in `updateNSView`.
         var onTextChanged: () -> Void
+        /// The managed text view (a `MarkdownTextView`).
         weak var textView: NSTextView?
+        /// The embedded header hosting view; its frame drives `MarkdownTextView.headerHeight`.
         weak var headerHostingView: NSHostingView<FrontmatterView>?
+        /// `true` while `updateNSView` replaces the text storage, so ``textDidChange(_:)`` doesn't
+        /// treat that as a user edit.
         var isUpdatingFromSwiftUI = false
+        /// Syntax highlighter; also the source of code fence ranges.
         private var highlighter = MarkdownHighlighter()
 
+        /// - Parameters:
+        ///   - text: Binding to the Markdown body.
+        ///   - onTextChanged: Called after each user edit.
         init(text: Binding<String>, onTextChanged: @escaping () -> Void) {
             self.text = text
             self.onTextChanged = onTextChanged
@@ -863,11 +1015,15 @@ extension MarkdownTextViewRepresentable {
             NotificationCenter.default.removeObserver(self)
         }
 
+        /// Copies the header hosting view's new height into `MarkdownTextView.headerHeight`, which
+        /// updates the text container's exclusion path.
         @objc func headerFrameDidChange(_ notification: Notification) {
             guard let headerHostingView, let mtv = textView as? MarkdownTextView else { return }
             mtv.headerHeight = headerHostingView.frame.height
         }
 
+        /// Handles a user edit: renumbers numbered lists in place, writes the text to the binding,
+        /// calls `onTextChanged` (autosave), and re-highlights. Ignored during SwiftUI-driven updates.
         func textDidChange(_ notification: Notification) {
             guard !isUpdatingFromSwiftUI, let tv = textView else { return }
             (tv as? MarkdownTextView)?.renumberAllLists()
@@ -876,6 +1032,8 @@ extension MarkdownTextViewRepresentable {
             refreshHighlighting()
         }
 
+        /// Recomputes code fences and applies highlighting, then refreshes link rects, code block
+        /// ranges, image previews and redraw; copy buttons are rebuilt on the next run-loop turn.
         func refreshHighlighting() {
             guard let tv = textView else { return }
             highlighter.recomputeCodeFenceRanges(in: tv.string)

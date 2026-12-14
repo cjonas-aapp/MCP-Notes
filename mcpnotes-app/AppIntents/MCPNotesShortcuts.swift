@@ -1,8 +1,13 @@
 import AppIntents
 
-/// Registers phrases that surface `CreateNoteIntent`/`SearchNotesIntent` directly in Siri and
-/// the Shortcuts app without any per-user setup.
+/// Registers phrases that surface the app's intents directly in Siri, Spotlight and the
+/// Shortcuts app without any per-user setup.
+///
+/// Covers ``CreateNoteIntent``, ``SearchNotesIntent``, ``OpenNoteIntent``,
+/// ``AppendToNoteIntent``, ``ToggleBookmarkIntent`` and ``ListBookmarkedNotesIntent``. Every
+/// phrase must contain `.applicationName`.
 struct MCPNotesShortcuts: AppShortcutsProvider {
+    /// The App Shortcuts, each with its invocation phrases, short title and SF Symbol.
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
             intent: CreateNoteIntent(),

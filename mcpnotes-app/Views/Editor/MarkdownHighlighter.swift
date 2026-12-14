@@ -1,17 +1,25 @@
 import SwiftUI
 #if canImport(AppKit)
 import AppKit
+/// The platform font type (`NSFont` on macOS, `UIFont` on iOS).
 typealias PlatformFont = NSFont
+/// The platform color type (`NSColor` on macOS, `UIColor` on iOS).
 typealias PlatformColor = NSColor
+/// Italic symbolic trait under its platform-specific name (`.italic` on AppKit).
 private let italicSymbolicTraits: NSFontDescriptor.SymbolicTraits = .italic
 #elseif canImport(UIKit)
 import UIKit
+/// The platform font type (`NSFont` on macOS, `UIFont` on iOS).
 typealias PlatformFont = UIFont
+/// The platform color type (`NSColor` on macOS, `UIColor` on iOS).
 typealias PlatformColor = UIColor
+/// Italic symbolic trait under its platform-specific name (`.traitItalic` on UIKit).
 private let italicSymbolicTraits: UIFontDescriptor.SymbolicTraits = .traitItalic
 
 // AppKit-style semantic color names used by the shared highlighting logic below,
 // so `applyHighlights` doesn't need per-platform branching.
+/// AppKit-style semantic color names mapped onto their UIKit equivalents (iOS only), so the shared
+/// highlighting code in ``MarkdownHighlighter`` compiles unchanged on both platforms.
 extension UIColor {
     static var labelColor: UIColor { .label }
     static var secondaryLabelColor: UIColor { .secondaryLabel }
@@ -22,15 +30,31 @@ extension UIColor {
 }
 #endif
 
-/// Applies TextKit 2 rendering attributes for CommonMark + GFM syntax highlighting.
+/// Applies TextKit 2 attributes for CommonMark + GFM syntax highlighting.
 ///
-/// Non-destructive: only touches rendering attributes on `NSTextLayoutManager`,
-/// leaving `NSTextStorage` (and the on-disk Markdown) as plain text.
+/// Cross-platform: used by both `MarkdownTextViewRepresentable+macOS.swift` (`NSTextView`) and
+/// `MarkdownTextViewRepresentable+iOS.swift` (`UITextView`). Platform differences are absorbed by the
+/// `PlatformFont`/`PlatformColor` typealiases and a `UIColor` extension that shims AppKit's semantic
+/// color names, so the core highlighting logic has no per-platform branching.
+///
+/// Non-destructive for the text: colors (foreground/background) are applied as `NSTextLayoutManager`
+/// rendering attributes. Fonts and strikethrough are written to `NSTextStorage` as attributes
+/// because rendering attributes have no visual effect for them; the underlying string (and the
+/// on-disk Markdown) is never modified. Every pass first resets colors, fonts, and strikethrough
+/// for the whole document, then re-applies them per ``MarkdownToken``.
+///
+/// Call ``recomputeCodeFenceRanges(in:)`` after text changes and before ``applyHighlights(to:)`` so
+/// tokenization skips inline syntax inside fenced code blocks.
 struct MarkdownHighlighter {
+    /// Ranges of fenced code block *content* (excluding the ``` marker lines); passed to the
+    /// tokenizer so Markdown inside code blocks isn't highlighted.
     private(set) var codeFenceRanges: [NSRange] = []
-    /// Full ranges including the opening and closing ``` marker lines.
+    /// Full ranges including the opening and closing ``` marker lines. Used by the text views to
+    /// draw code-block backgrounds and position the copy button.
     private(set) var codeFenceFullRanges: [NSRange] = []
 
+    /// Recomputes ``codeFenceRanges`` and ``codeFenceFullRanges`` from the current text.
+    /// - Parameter string: The full document text.
     mutating func recomputeCodeFenceRanges(in string: String) {
         let result = MarkdownPatterns.codeFenceRanges(in: string)
         codeFenceRanges = result.content
@@ -38,6 +62,9 @@ struct MarkdownHighlighter {
     }
 
 #if canImport(AppKit)
+    /// Re-highlights the entire document of a TextKit 2 `NSTextView` and marks it for redisplay.
+    /// No-op if the view has no TextKit 2 layout manager or content storage.
+    /// - Parameter textView: The editor's text view.
     func applyHighlights(to textView: NSTextView) {
         guard let layoutManager = textView.textLayoutManager,
               let contentStorage = textView.textContentStorage,
@@ -47,6 +74,9 @@ struct MarkdownHighlighter {
         textView.needsDisplay = true
     }
 #elseif canImport(UIKit)
+    /// Re-highlights the entire document of a TextKit 2 `UITextView` and marks it for redisplay.
+    /// No-op if the view has no TextKit 2 layout manager or `NSTextContentStorage`.
+    /// - Parameter textView: The editor's text view.
     func applyHighlights(to textView: UITextView) {
         guard let layoutManager = textView.textLayoutManager,
               let contentStorage = layoutManager.textContentManager as? NSTextContentStorage,
@@ -59,6 +89,15 @@ struct MarkdownHighlighter {
 
     /// Core highlighting logic, independent of the hosting text view type —
     /// operates only on TextKit 2 objects shared between AppKit and UIKit.
+    ///
+    /// Resets color rendering attributes, the base monospaced font, and strikethrough over the whole
+    /// document, then tokenizes with ``MarkdownToken/tokenize(_:codeFenceRanges:)`` and applies a
+    /// color and/or font per token style. Out-of-bounds ranges are skipped.
+    ///
+    /// - Parameters:
+    ///   - layoutManager: Receives foreground/background rendering attributes.
+    ///   - contentStorage: Converts `NSRange`s into `NSTextRange`s.
+    ///   - textStorage: Receives font and strikethrough attributes.
     private func applyHighlights(
         layoutManager: NSTextLayoutManager,
         contentStorage: NSTextContentStorage,

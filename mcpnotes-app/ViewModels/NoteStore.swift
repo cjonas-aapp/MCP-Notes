@@ -1,12 +1,24 @@
 import Foundation
 import Observation
 
+/// Progress of the RAG search index, as surfaced by ``NoteStore/indexingState``.
+///
+/// Drives the macOS-only `IndexingDot` in the sidebar and the status line in
+/// `RAGSettingsView`. On iOS the ``NoOpNoteIndexer`` is used, so the state still advances
+/// (e.g. to `.ready(count: 0)`) but has no visible UI.
 enum IndexingState {
+    /// Nothing has happened yet (fresh store, or right after ``NoteStore/switchDirectory()``).
     case idle
+    /// The index worker is processing notes. `indexed` is the number already handled in the
+    /// current run, `total` the number handled plus those still queued — both are
+    /// approximate when notes are added to the queue mid-run.
     case indexing(indexed: Int, total: Int)
+    /// The queue is drained; `count` is the number of notes currently in the index.
     case ready(count: Int)
+    /// Loading the notes directory failed during ``NoteStore/load()``.
     case failed
 
+    /// `true` only for ``indexing(indexed:total:)``.
     var isIndexing: Bool {
         if case .indexing = self { return true }
         return false
@@ -16,13 +28,42 @@ enum IndexingState {
 /// Central data store for all notes. Injected as an environment object
 /// so every view in the hierarchy shares the same instance.
 ///
-/// `notes` holds only metadata — no body — for every note, always. Full note content (`body`)
-/// is loaded from disk on demand (`loadFullNote(_:)`) and expected to be resident for at most
+/// `NoteStore` is the single source of truth for the app's notes and sits in the ViewModel
+/// layer: Views read from it (`@Environment(NoteStore.self)`) and write back through its
+/// methods; it in turn talks to ``FileServicing`` (disk I/O) and ``NoteIndexing`` (RAG/FTS
+/// index — ``NoteIndexer`` on macOS, ``NoOpNoteIndexer`` on iOS). It is created once in
+/// ``MCPNotesApp`` and is implicitly `@MainActor` (the app target's default actor isolation).
+///
+/// ## Lazy body loading
+/// ``notes`` holds only metadata — no body — for every note, always. Full note content (`body`)
+/// is loaded from disk on demand (``loadFullNote(_:)``) and expected to be resident for at most
 /// one note at a time: the note open in the editor, or transiently inside a loop that reads,
-/// checks, and discards one note's body before moving to the next (rename cascade, indexing
-/// worker). See CLAUDE.md's NoteStore section for the full design rationale.
+/// checks, and discards one note's body before moving to the next (rename cascade, wikilink
+/// unlinking on delete, content search, indexing worker).
+///
+/// ## Indexing
+/// Most changes go through the per-note debounce `scheduleIndexing(for:)` — default
+/// **300 s** (`indexDebounceDuration`, injectable for tests) — which only hands a note to the
+/// serial index queue once edits to it have settled. The queue worker reads each body from disk
+/// right before calling ``NoteIndexing/indexNoteIfChanged(_:)``, so unchanged notes skip ML
+/// inference. Exceptions: ``createNote()`` indexes immediately and ``reindexAll()`` clears the
+/// index and enqueues every note without debounce.
+///
+/// ## External changes
+/// A directory watcher (`.write`/`.link`) plus a per-file watcher for every note
+/// (`.write`/`.extend`/`.rename`/`.delete`) trigger ``scheduleExternalReload()`` (1 s debounce)
+/// → ``reloadExternalChanges()``. Per-file watchers must be re-opened after every write to a
+/// note because atomic replaces swap the inode out from under the open file descriptor.
+///
+/// ## Launch
+/// ``load()`` reads metadata inside `Task.detached`, because resolving the iCloud container can
+/// block long enough to trip iOS's scene-creation watchdog if done on the main actor.
 @Observable
 final class NoteStore {
+    /// Metadata for every note in the notes directory, sorted by filename
+    /// (`localizedCompare`, ascending). Never contains bodies.
+    ///
+    /// Setting it rebuilds ``allTags``.
     var notes: [NoteMetadata] = [] {
         didSet { rebuildAllTags() }
     }
@@ -31,21 +72,39 @@ final class NoteStore {
     /// blocks already-loaded notes from appearing.
     /// Stays true for at least 1s even on fast (non-iCloud) loads to avoid a flash.
     var isLoading: Bool = true
+    /// Current progress of the search index; see ``IndexingState``.
     var indexingState: IndexingState = .idle
     /// True when the search index had to be rebuilt due to corruption or inconsistency.
     /// Cleared when the user manually triggers a full re-index.
     var indexWasRecovered: Bool = false
 
+    // MARK: - Navigation history
+
     // Navigation history — back/forward like a browser
+    /// Visited note IDs in order. Forward entries beyond `navIndex` are truncated when a new
+    /// note is selected (browser semantics).
     @ObservationIgnored private var navHistory: [UUID] = []
+    /// Position of the current note in `navHistory`; `-1` when the history is empty.
     @ObservationIgnored private var navIndex: Int = -1
+    /// Set while back/forward (or a programmatic reselection after deletion) changes
+    /// ``selectedNoteID``, so that change is not recorded as a new history entry.
     @ObservationIgnored private var isNavigating: Bool = false
+    /// Set while ``renameNote(_:to:onComplete:)`` is running; suppresses
+    /// ``reloadExternalChanges()`` so the rename's own file writes aren't misread as external edits.
     @ObservationIgnored private var isRenaming: Bool = false
 
+    /// Whether ``navigateBack()`` has an earlier entry to go to.
     private(set) var canNavigateBack: Bool = false
+    /// Whether ``navigateForward()`` has a later entry to go to.
     private(set) var canNavigateForward: Bool = false
 
+    /// Backing storage for ``selectedNoteID``; observation is driven manually by its accessors.
     @ObservationIgnored private var _selectedNoteID: UUID?
+    /// ID of the note currently shown in the editor (`nil` = nothing selected).
+    ///
+    /// Custom accessors keep `@Observable` tracking (`access`/`withMutation`) while also
+    /// recording every user-driven change to a *different* note in the browser-style history
+    /// (unless `isNavigating` is set).
     var selectedNoteID: UUID? {
         get {
             access(keyPath: \.selectedNoteID)
@@ -67,6 +126,7 @@ final class NoteStore {
         }
     }
 
+    /// Selects the previous note in the navigation history, if any, without recording a new entry.
     func navigateBack() {
         guard canNavigateBack else { return }
         isNavigating = true
@@ -76,6 +136,7 @@ final class NoteStore {
         updateNavState()
     }
 
+    /// Selects the next note in the navigation history, if any, without recording a new entry.
     func navigateForward() {
         guard canNavigateForward else { return }
         isNavigating = true
@@ -85,34 +146,53 @@ final class NoteStore {
         updateNavState()
     }
 
+    /// Recomputes ``canNavigateBack`` / ``canNavigateForward`` from `navIndex` and `navHistory`.
     private func updateNavState() {
         canNavigateBack = navIndex > 0
         canNavigateForward = navIndex < navHistory.count - 1
     }
 
+    // MARK: - Dependencies & internal state
+
+    /// Disk I/O for notes (``FileService`` in production, a mock in tests).
     private let fileService: any FileServicing
+    /// Search/RAG index (``NoteIndexer`` on macOS, ``NoOpNoteIndexer`` on iOS, a mock in tests).
     private let indexer: any NoteIndexing
 
+    /// Watches the notes directory itself for added/removed/renamed entries.
     private var directoryWatcher: DispatchSourceFileSystemObject?
+    /// File descriptor backing ``directoryWatcher``; closed by the source's cancel handler.
     private var watcherFD: Int32 = -1
-    // Per-note file watchers. The directory-level watcher only fires on dirent changes
-    // (add/remove/rename) — a plain in-place write to an existing file's contents (which is
-    // how iCloud sync sometimes updates an already-materialized note) never touches the
-    // directory's own vnode and is invisible to it. Watching each note's file directly closes
-    // that gap. Any write — ours or iCloud's — that replaces the file atomically also swaps
-    // out the underlying inode, which stales the open fd, so watchers are always torn down
-    // and reopened rather than reused.
+    /// Per-note file watchers. The directory-level watcher only fires on dirent changes
+    /// (add/remove/rename) — a plain in-place write to an existing file's contents (which is
+    /// how iCloud sync sometimes updates an already-materialized note) never touches the
+    /// directory's own vnode and is invisible to it. Watching each note's file directly closes
+    /// that gap. Any write — ours or iCloud's — that replaces the file atomically also swaps
+    /// out the underlying inode, which stales the open fd, so watchers are always torn down
+    /// and reopened rather than reused.
     private var fileWatchers: [UUID: DispatchSourceFileSystemObject] = [:]
+    /// Pending debounced ``reloadExternalChanges()`` call; replaced on every watcher event.
     private var reloadTask: Task<Void, Never>?
+    /// FIFO of notes waiting to be indexed, deduplicated by ID. Metadata only — bodies are read
+    /// by the worker one at a time.
     private var noteIndexQueue: [NoteMetadata] = []
+    /// The single worker draining ``noteIndexQueue``; `nil` when idle.
     private var indexWorkerTask: Task<Void, Never>?
-    // Per-note debounce for handing an edited note off to the (expensive, ML-backed) indexer —
-    // separate from EditorViewModel's own 1s autosave-to-disk debounce. Without this, a note
-    // that keeps getting edited in bursts more than 1s apart would re-embed on every single
-    // pause; this only enqueues once edits actually stop for `indexDebounceDuration`.
+    /// Per-note debounce for handing an edited note off to the (expensive, ML-backed) indexer —
+    /// separate from EditorViewModel's own 1s autosave-to-disk debounce. Without this, a note
+    /// that keeps getting edited in bursts more than 1s apart would re-embed on every single
+    /// pause; this only enqueues once edits actually stop for `indexDebounceDuration`.
     private var indexDebounceTasks: [UUID: Task<Void, Never>] = [:]
+    /// How long a note must go unchanged before it's handed to the index queue (default 300 s).
     private let indexDebounceDuration: Duration
 
+    /// Creates the store. Does not touch the disk — call ``load()`` afterwards.
+    ///
+    /// - Parameters:
+    ///   - fileService: Disk I/O implementation; defaults to ``FileService``.
+    ///   - indexer: Search index; ``NoteIndexer`` on macOS, ``NoOpNoteIndexer`` on iOS.
+    ///   - indexDebounceDuration: Per-note indexing debounce. Tests pass `.zero` so indexing
+    ///     happens during the test instead of 300 s later.
     init(fileService: any FileServicing = FileService(),
                 indexer: any NoteIndexing,
                 indexDebounceDuration: Duration = .seconds(300)) {
@@ -129,24 +209,41 @@ final class NoteStore {
         for task in indexDebounceTasks.values { task.cancel() }
     }
 
+    /// Metadata of the note matching ``selectedNoteID``, or `nil` if none/unknown.
     var selectedNote: NoteMetadata? {
         notes.first { $0.id == selectedNoteID }
     }
 
+    /// Every distinct tag across ``notes``, sorted ascending. Rebuilt whenever ``notes`` changes
+    /// (only reassigned when the result actually differs, to avoid spurious view updates).
     private(set) var allTags: [String] = []
 
+    /// Notes with ``NoteMetadata/isBookmarked`` set, in ``notes`` order (the Favorites list).
     var bookmarkedNotes: [NoteMetadata] {
         notes.filter(\.isBookmarked)
     }
 
     // MARK: - Loading
 
+    /// Cold-start load: reads all note metadata, syncs the index, and starts file watching.
+    ///
+    /// Returns once ``notes`` is populated; ``isLoading`` is cleared afterwards (after at least
+    /// 1 s). Also called by ``switchDirectory()``.
     func load() async {
         let start = ContinuousClock.now
         await loadNotes()
         dismissLoadingIndicator(after: start)
     }
 
+    /// Implementation of ``load()``.
+    ///
+    /// 1. Loads metadata off the main actor (`Task.detached`; see the iOS watchdog note on
+    ///    ``NoteStore``). On failure sets ``indexingState`` to `.failed` and returns.
+    /// 2. Loads the persisted index; flags ``indexWasRecovered`` if it had to be reset.
+    /// 3. Removes index entries for notes deleted while the app was closed.
+    /// 4. Schedules (debounced) indexing for every note — unchanged notes are skipped later
+    ///    by ``NoteIndexing/indexNoteIfChanged(_:)``.
+    /// 5. Starts the directory watcher and per-file watchers.
     private func loadNotes() async {
         do {
             // Resolving the notes directory can block for a while on first access
@@ -196,12 +293,21 @@ final class NoteStore {
     /// Loads a note's full content on demand — the only place in the app that should hold a
     /// note's `body` for longer than a single local scope (the editor, for as long as that
     /// note stays open).
+    ///
+    /// - Parameter metadata: The note to load; only its ``NoteMetadata/fileURL`` is used.
+    /// - Returns: The note including its full body, freshly read from disk.
+    /// - Throws: Any error from ``FileServicing/loadNote(at:)`` (missing file, parse failure).
     func loadFullNote(_ metadata: NoteMetadata) async throws -> Note {
         try await fileService.loadNote(at: metadata.fileURL)
     }
 
     // MARK: - CRUD
 
+    /// Creates a new empty note named "New Note" (uniquified by ``FileService``), selects it, and
+    /// indexes it immediately (the only path that bypasses the indexing debounce).
+    ///
+    /// Side effects: writes a new file, starts a per-file watcher, updates ``selectedNoteID``
+    /// (and thus navigation history). Errors are currently swallowed.
     func createNote() async {
         do {
             let note = try fileService.createNote(baseName: "New Note")
@@ -217,6 +323,18 @@ final class NoteStore {
         }
     }
 
+    /// Persists an edited note — called by the editor's debounced autosave.
+    ///
+    /// Updates the in-memory metadata synchronously, then in a `Task` saves the file, refreshes
+    /// ``NoteMetadata/modifiedAt`` from the written file (so the next external-reload diff doesn't
+    /// mistake our own save for an external change), re-opens the file watcher, and schedules
+    /// debounced indexing.
+    ///
+    /// The bookmark flag is taken from the store, not from `updated`, so a bookmark toggled while
+    /// the editor held an older copy is never overwritten. Notes not present in ``notes`` are
+    /// ignored. Save errors are currently swallowed.
+    ///
+    /// - Parameter updated: The full note as edited (body included).
     func updateNote(_ updated: Note) {
         guard let index = notes.firstIndex(where: { $0.id == updated.id }) else { return }
         var merged = updated
@@ -237,6 +355,14 @@ final class NoteStore {
         }
     }
 
+    /// Deletes a note and cleans up everything that referenced it.
+    ///
+    /// Synchronously: stops its watcher, cancels its pending indexing, removes it from ``notes``
+    /// and the navigation history, and — if it was selected — selects the current history entry
+    /// or the first note. Then, in a `Task`: deletes the file, removes it from the index, and
+    /// strips `[[filename]]` wikilinks to it from all other notes (see `unlinkWikilinks(to:)`).
+    ///
+    /// - Parameter note: The note to delete.
     func deleteNote(_ note: NoteMetadata) {
         stopWatchingFile(id: note.id)
         indexDebounceTasks.removeValue(forKey: note.id)?.cancel()
@@ -264,6 +390,12 @@ final class NoteStore {
     /// Removes `[[filename]]` entirely from every other note so deleted
     /// notes don't leave dead links behind. `![[...]]` embeds are left alone. Like the
     /// rename cascade, loads/rewrites one note at a time.
+    ///
+    /// Matching is case-insensitive and ignores surrounding whitespace inside the brackets.
+    /// Each modified note is saved, its metadata/watcher refreshed, and debounced indexing
+    /// scheduled.
+    ///
+    /// - Parameter filename: Filename (without `.md`) of the deleted note.
     private func unlinkWikilinks(to filename: String) async {
         let pattern = /(!?)\[\[([^\]\n]+)\]\]/
         let target = filename.lowercased()
@@ -292,6 +424,20 @@ final class NoteStore {
         if !changed.isEmpty { scheduleIndexing(for: changed) }
     }
 
+    /// Renames a note's file and rewrites `[[oldName]]` wikilinks in every other note to
+    /// `[[newName]]` (case-insensitive match).
+    ///
+    /// Runs asynchronously in a main-actor `Task`; `isRenaming` suppresses external-reload
+    /// handling for the duration. The cascade loads, rewrites and saves candidate notes one at a
+    /// time, so at most one other note's body is resident. The renamed note and every rewritten
+    /// note get fresh file watchers and debounced indexing. Validation of `newName` is the
+    /// caller's job (see ``NoteFilenameValidator``); an empty name is ignored.
+    ///
+    /// - Parameters:
+    ///   - note: The note to rename.
+    ///   - newName: New filename without the `.md` extension.
+    ///   - onComplete: Called on the main actor with the filenames of notes whose wikilinks were
+    ///     rewritten (empty if the rename itself failed).
     func renameNote(_ note: NoteMetadata, to newName: String, onComplete: (@MainActor (_ updatedNoteFilenames: [String]) -> Void)? = nil) {
         guard !newName.isEmpty else { return }
         let oldName = note.filename
@@ -347,6 +493,9 @@ final class NoteStore {
 
     /// Stops the directory watcher, clears in-memory state, and reloads from the current
     /// `FileService.notesDirectoryURL`. Call after changing the notes directory.
+    ///
+    /// Also cancels pending indexing debounces and resets selection, navigation history,
+    /// ``indexingState`` and ``indexWasRecovered`` before calling ``load()``.
     func switchDirectory() async {
         directoryWatcher?.cancel()
         directoryWatcher = nil
@@ -363,6 +512,10 @@ final class NoteStore {
         await load()
     }
 
+    /// Wipes the search index and re-indexes every note immediately (no debounce).
+    ///
+    /// Triggered by the "re-index" button in `RAGSettingsView`; clears ``indexWasRecovered``.
+    /// No-op when there are no notes.
     func reindexAll() async {
         guard !notes.isEmpty else { return }
         indexWasRecovered = false
@@ -373,10 +526,27 @@ final class NoteStore {
 
     // MARK: - Search
 
+    /// Hybrid (vector + BM25) index search returning note IDs, best first.
+    ///
+    /// Always empty on iOS (``NoOpNoteIndexer``).
+    ///
+    /// - Parameters:
+    ///   - query: Free-text query.
+    ///   - limit: Maximum number of results.
+    /// - Returns: Matching note IDs in rank order.
+    /// - Throws: Embedding errors from the indexer.
     func search(query: String, limit: Int = 10) async throws -> [UUID] {
         try await indexer.search(query: query, limit: limit)
     }
 
+    /// Like ``search(query:limit:)`` but includes a similarity score per hit — powers the
+    /// sidebar's "Related" search section (shown as a percentage). Always empty on iOS.
+    ///
+    /// - Parameters:
+    ///   - query: Free-text query.
+    ///   - limit: Maximum number of results.
+    /// - Returns: `(id, score)` pairs, best first.
+    /// - Throws: Embedding errors from the indexer.
     func searchRanked(query: String, limit: Int = 10) async throws -> [(id: UUID, score: Float)] {
         try await indexer.searchRanked(query: query, limit: limit)
     }
@@ -385,6 +555,15 @@ final class NoteStore {
     /// checking for a match and discarding the body immediately after — never holds more than
     /// one candidate's body in memory, and preserves exact substring semantics (unlike a
     /// token-based FTS index) on both platforms.
+    ///
+    /// A note matches if its (markdown-stripped) body contains `query` case-insensitively —
+    /// yielding a snippet via ``SnippetBuilder`` — or, failing that, if any tag contains it
+    /// (yielding a match with a `nil` snippet). Debouncing is the caller's (`SidebarView`'s) job.
+    ///
+    /// - Parameters:
+    ///   - query: Search text; empty returns no results.
+    ///   - candidates: Notes to scan, typically those not already shown in the Title section.
+    /// - Returns: Matches in `candidates` order.
     func searchNoteBodies(query: String, in candidates: [NoteMetadata]) async -> [BodySearchMatch] {
         guard !query.isEmpty else { return [] }
         let lowerQuery = query.lowercased()
@@ -401,20 +580,32 @@ final class NoteStore {
         return results
     }
 
+    /// IDs of notes that `noteID` links to via `[[wikilinks]]`, as recorded in the index.
+    /// Reflects the last indexed state (may lag edits by the indexing debounce); empty on iOS.
     func outgoingLinks(from noteID: UUID) async -> [UUID] {
         await indexer.outgoingLinks(from: noteID)
     }
 
+    /// IDs of notes whose `[[wikilinks]]` point to `noteID` (backlinks), from the index.
+    /// Reflects the last indexed state; empty on iOS.
     func incomingLinks(to noteID: UUID) async -> [UUID] {
         await indexer.incomingLinks(to: noteID)
     }
 
+    /// Every wikilink edge in the index — feeds the macOS-only `WikilinkGraphView`.
     func allWikilinkEdges() async -> [(source: UUID, target: UUID)] {
         await indexer.allLinks()
     }
 
     // MARK: - Bookmarks
 
+    /// Flips a note's bookmark flag.
+    ///
+    /// Updates ``notes`` synchronously, then writes the `bookmarked` frontmatter key via
+    /// ``FileServicing/setBookmarked(_:at:)`` (no body needed) and re-opens the file watcher.
+    /// Does not schedule indexing. Unknown IDs are ignored.
+    ///
+    /// - Parameter noteID: The note to toggle.
     func toggleBookmark(for noteID: UUID) {
         guard let index = notes.firstIndex(where: { $0.id == noteID }) else { return }
         notes[index].isBookmarked.toggle()
@@ -489,10 +680,12 @@ final class NoteStore {
         }
     }
 
+    /// Keeps ``notes`` sorted by filename (`localizedCompare`, ascending).
     private func sortNotes() {
         notes.sort { $0.filename.localizedCompare($1.filename) == .orderedAscending }
     }
 
+    /// Recomputes ``allTags`` from ``notes``; called from the `notes` `didSet`.
     private func rebuildAllTags() {
         let rebuilt = Array(Set(notes.flatMap(\.tags))).sorted()
         if rebuilt != allTags { allTags = rebuilt }
@@ -500,6 +693,9 @@ final class NoteStore {
 
     // MARK: - File watching
 
+    /// Opens a `DispatchSource` on ``FileService/notesDirectoryURL`` for `.write`/`.link` events
+    /// (entries added, removed or renamed), each of which triggers ``scheduleExternalReload()``.
+    /// Silently does nothing if the directory can't be opened.
     private func startWatchingNotesDirectory() {
         let dir = FileService.notesDirectoryURL
         let fd = open(dir.path, O_EVTONLY)
@@ -551,15 +747,19 @@ final class NoteStore {
         }
     }
 
+    /// Cancels and forgets the per-file watcher for one note (its fd is closed by the cancel handler).
     private func stopWatchingFile(id: UUID) {
         fileWatchers.removeValue(forKey: id)?.cancel()
     }
 
+    /// Cancels every per-file watcher, e.g. when switching notes directories.
     private func stopWatchingAllFiles() {
         for source in fileWatchers.values { source.cancel() }
         fileWatchers.removeAll()
     }
 
+    /// Debounces ``reloadExternalChanges()`` by 1 s; every call restarts the timer, so a burst
+    /// of file-system events (e.g. an iCloud sync or MCP-server write) results in one reload.
     func scheduleExternalReload() {
         reloadTask?.cancel()
         reloadTask = Task { [weak self] in
@@ -569,6 +769,13 @@ final class NoteStore {
         }
     }
 
+    /// Re-reads all note metadata from disk and applies the diff against ``notes``.
+    ///
+    /// Detects removed, added and changed notes (by ``NoteMetadata/modifiedAt``, filename, tags
+    /// or bookmark flag — no bodies are read). Then: updates ``notes``, re-syncs per-file
+    /// watchers, repairs navigation history/selection for removed notes, removes deleted notes
+    /// from the index immediately, and schedules debounced indexing for added/changed notes.
+    /// Skipped entirely while a rename is in progress or if loading fails.
     func reloadExternalChanges() async {
         guard !isRenaming else { return }
         guard let freshNotes = try? await fileService.loadAllNotesMetadata() else { return }
@@ -640,8 +847,14 @@ final class NoteStore {
 
 /// A "Content" search hit: the note plus (if the match came from body text) the highlighted
 /// context around it. `match` is `nil` when the note matched via a tag instead of its body.
+///
+/// Returned by ``NoteStore/searchNoteBodies(query:in:)`` and rendered by `SidebarView`'s
+/// "Content" section via `NoteListItemView`.
 struct BodySearchMatch: Identifiable {
+    /// The matching note.
     let metadata: NoteMetadata
+    /// Snippet around the body match, or `nil` for a tag-only match.
     let match: SnippetBuilder.Match?
+    /// Same as the note's ID, so a note appears at most once per result list.
     var id: UUID { metadata.id }
 }

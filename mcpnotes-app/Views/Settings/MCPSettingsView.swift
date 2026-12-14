@@ -1,7 +1,26 @@
 import SwiftUI
 
+/// The "MCP" tab of ``SettingsView``: generates a copy-pasteable setup snippet that registers the
+/// bundled `mcpnotes-server` executable with an external MCP client.
+///
+/// The app never launches the server itself — the MCP client spawns it and talks to it over
+/// stdio. The snippet therefore contains two values computed at runtime:
+/// - the absolute path to `Contents/MacOS/mcpnotes-server` inside the running app bundle, and
+/// - the current notes folder (``FileService/notesDirectoryURL``), passed as the
+///   `MCPNOTES_DIR` environment variable so the server reads/writes the same notes as the app.
+///
+/// The snippet format depends on the selected ``MCPClient`` (JSON, TOML, a terminal command, or
+/// plain form-field values). Both paths typically contain spaces (`MCP Notes.app`, iCloud's
+/// `Mobile Documents`), so they are never interpolated raw into machine-parsed formats: shell
+/// commands use `shellQuoted(_:)` and JSON/TOML values use `stringLiteral(_:)`.
+/// Because the server path is tied to the app's current location, the snippet must be
+/// regenerated if the app is moved or reinstalled.
+///
+/// **macOS-only**.
 struct MCPSettingsView: View {
+    /// Drives the transient "Copied" confirmation on the copy button (reset after 2 s).
     @State private var copied = false
+    /// The client whose snippet and instructions are shown.
     @State private var selectedClient: MCPClient = .claudeDesktop
 
     var body: some View {
@@ -45,6 +64,7 @@ struct MCPSettingsView: View {
         .formStyle(.grouped)
     }
 
+    /// Replaces the general pasteboard's contents with ``snippet`` and shows "Copied" for 2 seconds.
     private func copySnippet() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(snippet, forType: .string)
@@ -55,20 +75,29 @@ struct MCPSettingsView: View {
         }
     }
 
+    /// Absolute path of the `mcpnotes-server` executable embedded in the running app bundle
+    /// (copied there by the "Copy Server Executable" build phase). Unquoted; usually contains spaces.
     private var serverPath: String {
         Bundle.main.bundlePath + "/Contents/MacOS/mcpnotes-server"
     }
 
+    /// The notes folder currently used by the app, passed to the server as `MCPNOTES_DIR`. Unquoted.
     private var notesPath: String {
         FileService.notesDirectoryURL.path(percentEncoded: false)
     }
 
     /// Wraps a value in single quotes so paths with spaces (e.g. "MCP Notes.app") survive the shell as one argument.
+    ///
+    /// Embedded single quotes are escaped with the POSIX `'\''` idiom (close, escaped quote, reopen).
+    /// - Parameter value: Raw path or argument.
+    /// - Returns: A single shell word safe to paste into `zsh`/`bash`.
     private func shellQuoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     /// Double-quoted string literal valid in both JSON and TOML basic strings (escapes backslash and quote).
+    /// - Parameter value: Raw path.
+    /// - Returns: The value including surrounding double quotes.
     private func stringLiteral(_ value: String) -> String {
         let escaped = value
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -76,6 +105,14 @@ struct MCPSettingsView: View {
         return "\"" + escaped + "\""
     }
 
+    /// The setup text for ``selectedClient``:
+    /// - ``MCPClient/claudeDesktop``: JSON `mcpServers.mcpnotes` entry for `claude_desktop_config.json`.
+    /// - ``MCPClient/claudeCode``: `claude mcp add -s user …` terminal command (user scope).
+    /// - ``MCPClient/chatGPTDesktop``: TOML `[mcp_servers.mcpnotes]` table for `~/.codex/config.toml`.
+    /// - ``MCPClient/codex``: `codex mcp add …` terminal command (writes the same TOML file).
+    /// - ``MCPClient/openCode``: JSON for `opencode.json`, server keyed directly under `mcp`.
+    /// - ``MCPClient/lmStudio``: human-readable field values for LM Studio's "Add Custom MCP" form;
+    ///   paths are shown raw since they are pasted into individual text fields, not parsed.
     private var snippet: String {
         switch selectedClient {
         case .claudeDesktop:
@@ -132,16 +169,28 @@ struct MCPSettingsView: View {
     }
 }
 
+/// An external MCP client that ``MCPSettingsView`` can generate a setup snippet for.
+///
+/// Each case determines the snippet format (see ``MCPSettingsView``) and the accompanying
+/// ``instructions`` text. Declaration order is the order shown in the client picker.
 enum MCPClient: CaseIterable, Identifiable {
+    /// Claude Desktop — JSON entry in `~/Library/Application Support/Claude/claude_desktop_config.json`.
     case claudeDesktop
+    /// Claude Code CLI — `claude mcp add -s user` terminal command.
     case claudeCode
+    /// ChatGPT Desktop — TOML in `~/.codex/config.toml`, the config it shares with Codex.
     case chatGPTDesktop
+    /// OpenAI Codex CLI — `codex mcp add` terminal command.
     case codex
+    /// OpenCode — JSON in `opencode.json` (project) or `~/.config/opencode/opencode.json` (global).
     case openCode
+    /// LM Studio — values for the "Add Custom MCP" form in its Program tab.
     case lmStudio
 
+    /// The case itself, for `ForEach`/`Picker` identity.
     var id: Self { self }
 
+    /// Product name shown in the client picker.
     var displayName: String {
         switch self {
         case .claudeDesktop: "Claude Desktop"
@@ -153,6 +202,8 @@ enum MCPClient: CaseIterable, Identifiable {
         }
     }
 
+    /// User-facing explanation of where to put the snippet (config file path or terminal) and
+    /// whether the client needs a restart.
     var instructions: String {
         switch self {
         case .claudeDesktop:

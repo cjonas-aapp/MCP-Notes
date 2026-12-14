@@ -1,16 +1,33 @@
 import SwiftUI
 
+/// The app entry point: owns the single ``NoteStore`` and declares all scenes.
+///
+/// Creates the one ``NoteStore`` for the process — with the real ``NoteIndexer`` on macOS and
+/// ``NoOpNoteIndexer`` on iOS — and injects it via `.environment(_:)` into every scene. Notes are
+/// loaded by ``ContentView`` (`.task { await store.load() }`), not here.
+///
+/// Scenes:
+/// - Main `WindowGroup` → ``ContentView`` (sidebar + editor), with a ⌘N "New Note" command.
+/// - `WindowGroup(for: UUID.self)` — a note opened in its own window (via the sidebar
+///   context menu), showing `NoteEditorView` for that note ID.
+/// - macOS only: the "Wikilink Graph" `Window` (`id: "wikilink-graph"`) and the `Settings` scene.
+///
+/// Every time the scene becomes active it triggers ``NoteStore/scheduleExternalReload()`` and
+/// applies any note selection requested by an App Intent via ``PendingNoteNavigation``.
 @main
 struct MCPNotesApp: App {
 #if os(macOS)
+    /// The app-wide note store (macOS: backed by the RAG ``NoteIndexer``).
     @State private var noteStore = NoteStore(indexer: NoteIndexer())
 #else
+    /// The app-wide note store (iOS: no search index, ``NoOpNoteIndexer``).
     @State private var noteStore = NoteStore(indexer: NoOpNoteIndexer())
 #endif
+    /// Observed to re-sync with disk whenever the app returns to the foreground.
     @Environment(\.scenePhase) private var scenePhase
 
-    // Skip SwiftUI UI initialization during test runs to avoid crashes in macOS 26 beta
-    // system frameworks (NSSplitView, DynamicPropertyBuffer) before the test runner connects.
+    /// Skip SwiftUI UI initialization during test runs to avoid crashes in macOS 26 beta
+    /// system frameworks (NSSplitView, DynamicPropertyBuffer) before the test runner connects.
     private var isRunningTests: Bool {
         ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
     }

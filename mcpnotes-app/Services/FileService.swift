@@ -3,14 +3,36 @@ import Foundation
 /// Handles reading and writing note files from the notes directory.
 ///
 /// Notes are stored as flat `.md` files — no subdirectories. The preferred
-/// location is the app's iCloud Drive container; the local Application Support
+/// location is the app's iCloud Drive container; the local `~/Documents/MCP Notes`
 /// directory is used as a fallback during development without iCloud configured.
+///
+/// Service layer: the only production conformance of ``FileServicing`` and the single gateway
+/// for note disk I/O — app code should never read or write note files directly (exception:
+/// `ImportSettingsView` writes brand-new imported files straight into ``notesDirectoryURL``).
+/// ``NoteStore`` owns one instance; the App Intents create their own. The struct holds no
+/// instance state; the notes-directory configuration lives in static members.
+///
+/// Directory resolution order (see ``notesDirectoryURL``): a user-chosen custom folder
+/// (security-scoped bookmark on macOS, plain bookmark on iOS — there is no folder picker on iOS),
+/// then iCloud Drive (`<ubiquity container>/Documents`), then `~/Documents/MCP Notes`.
+/// Resolving iCloud via `FileManager.url(forUbiquityContainerIdentifier:)` can block for a long
+/// time on first access — keep it off the main thread during launch.
+///
+/// File format and parsing are delegated to ``FrontmatterParser``. All writes are atomic
+/// (temp file + replace), which swaps the file's inode — ``NoteStore`` must re-open its
+/// per-file watcher afterwards. Implicitly `@MainActor` (app-target default isolation).
 struct FileService: FileServicing {
 
+    /// Creates a stateless file service; all configuration is static.
     init() {}
 
     /// Root directory where all note files are stored.
     /// Priority: custom user-chosen folder > iCloud Drive > ~/Documents/MCP Notes.
+    ///
+    /// Recomputed on every access (not cached, except for the active custom URL). The first
+    /// access may resolve the custom bookmark (and start security-scoped access) or create the
+    /// iCloud/local directory as a side effect. The iCloud lookup can block — avoid calling this
+    /// on the main thread at launch.
     static var notesDirectoryURL: URL {
         if let url = activeCustomURL ?? resolveCustomNotesDirectory() {
             return url
@@ -22,9 +44,19 @@ struct FileService: FileServicing {
     }
 
     /// The currently active security-scoped custom directory URL, if set.
+    ///
+    /// Only reflects a bookmark that has already been resolved/activated in this process
+    /// (via ``setCustomNotesDirectory(_:)`` or a prior ``notesDirectoryURL`` access).
     static var customNotesDirectoryURL: URL? { activeCustomURL }
 
     /// Persists `url` as a security-scoped bookmark and activates it immediately.
+    ///
+    /// Stops access to any previously active custom folder, stores the bookmark in
+    /// `UserDefaults`, and starts security-scoped access to `url`. Callers should then call
+    /// ``NoteStore/switchDirectory()`` so the store reloads from the new location.
+    ///
+    /// - Parameter url: Folder chosen by the user (e.g. via `NSOpenPanel` in `StorageSettingsView`).
+    /// - Throws: Errors from creating the bookmark data.
     static func setCustomNotesDirectory(_ url: URL) throws {
         activeCustomURL?.stopAccessingSecurityScopedResource()
         activeCustomURL = nil
@@ -39,6 +71,9 @@ struct FileService: FileServicing {
     }
 
     /// Removes the custom directory bookmark and reverts to the default location.
+    ///
+    /// Stops security-scoped access and deletes the stored bookmark; does not move any files.
+    /// Follow up with ``NoteStore/switchDirectory()``.
     static func clearCustomNotesDirectory() {
         activeCustomURL?.stopAccessingSecurityScopedResource()
         activeCustomURL = nil
@@ -50,6 +85,13 @@ struct FileService: FileServicing {
     /// `String(contentsOf:)` to implicitly download each one in sequence — with many
     /// small notes that serial per-file network latency, not file size, is what makes
     /// a cold start slow on a freshly-signed-in device.
+    ///
+    /// Holds **every** note's body in memory — only `AppIntents/*` use this. ``NoteStore`` uses
+    /// ``loadAllNotesMetadata()`` instead. Files that can't be read or lack valid frontmatter
+    /// are silently skipped.
+    ///
+    /// - Returns: All notes, sorted by filename (`localizedCompare`, ascending).
+    /// - Throws: If the notes directory can't be listed.
     func loadAllNotes() async throws -> [Note] {
         let files = try mdFiles()
         let notes = try await withThrowingTaskGroup(of: Note?.self) { group in
@@ -67,6 +109,13 @@ struct FileService: FileServicing {
 
     /// Same directory scan as `loadAllNotes()`, but reads only what's needed to build
     /// `NoteMetadata` (including a bounded `preview` snippet) — never keeps a full body around.
+    ///
+    /// Each file is still read and parsed in full, but its body is dropped once
+    /// ``NoteMetadata/preview`` has been computed. Unreadable files and files without valid
+    /// frontmatter are silently skipped. Used for cold start and external-change diffs.
+    ///
+    /// - Returns: Metadata for every note, sorted by filename (`localizedCompare`, ascending).
+    /// - Throws: If the notes directory can't be listed.
     func loadAllNotesMetadata() async throws -> [NoteMetadata] {
         let files = try mdFiles()
         let metadata = try await withThrowingTaskGroup(of: NoteMetadata?.self) { group in
@@ -84,6 +133,13 @@ struct FileService: FileServicing {
 
     /// Loads a single note's full content on demand — used by the editor and by anything that
     /// needs one note's body (indexing worker, rename cascade) without holding the whole vault.
+    ///
+    /// Downloads the file first if it is a not-yet-local iCloud item.
+    ///
+    /// - Parameter fileURL: Location of the `.md` file.
+    /// - Returns: The parsed note with its full body.
+    /// - Throws: `CocoaError(.fileReadCorruptFile)` if the file can't be read or has no valid
+    ///   frontmatter.
     func loadNote(at fileURL: URL) async throws -> Note {
         guard let note = try await Self.readNote(at: fileURL) else {
             throw CocoaError(.fileReadCorruptFile)
@@ -91,6 +147,7 @@ struct FileService: FileServicing {
         return note
     }
 
+    /// Non-hidden `.md` files directly inside ``notesDirectoryURL`` (no recursion).
     private func mdFiles() throws -> [URL] {
         let dir = Self.notesDirectoryURL
         return try FileManager.default.contentsOfDirectory(
@@ -100,6 +157,10 @@ struct FileService: FileServicing {
         ).filter { $0.pathExtension == "md" }
     }
 
+    /// Reads and parses one note file (waiting for an iCloud download if needed).
+    ///
+    /// Filename comes from the URL; dates come from file-system attributes (falling back to
+    /// `.distantPast`). Returns `nil` instead of throwing for unreadable or unparsable files.
     private static func readNote(at url: URL) async throws -> Note? {
         await waitForDownload(of: url)
         guard
@@ -123,6 +184,8 @@ struct FileService: FileServicing {
         )
     }
 
+    /// Like `readNote(at:)` but returns ``NoteMetadata``; the parsed body is used only to
+    /// build the preview and then discarded. Returns `nil` for unreadable or unparsable files.
     private static func readNoteMetadata(at url: URL) async throws -> NoteMetadata? {
         await waitForDownload(of: url)
         guard
@@ -163,12 +226,26 @@ struct FileService: FileServicing {
         }
     }
 
+    /// Serializes `note` (frontmatter + body) and atomically writes it to ``Note/fileURL``.
+    ///
+    /// The note's ``Note/filename`` is not used — renaming is ``renameNote(_:to:)``'s job.
+    /// The atomic write replaces the file's inode, so file watchers must be re-opened.
+    ///
+    /// - Parameter note: The full note to write.
+    /// - Throws: File-system write errors.
     func saveNote(_ note: Note) throws {
         let content = FrontmatterParser.serialize(uid: note.id, tags: note.tags, isBookmarked: note.isBookmarked, body: note.body)
         try content.write(to: note.fileURL, atomically: true, encoding: .utf8)
     }
 
     /// Creates a new note file, appending a numeric suffix to avoid name collisions.
+    ///
+    /// Tries `baseName`, then `"baseName 1"`, `"baseName 2"`, … until no file with that name
+    /// exists, and writes an empty note with a fresh `uid`.
+    ///
+    /// - Parameter baseName: Desired filename without `.md`.
+    /// - Returns: The newly written note.
+    /// - Throws: File-system write errors.
     func createNote(baseName: String = "New Note") throws -> Note {
         let dir = Self.notesDirectoryURL
         var filename = baseName
@@ -186,6 +263,12 @@ struct FileService: FileServicing {
 
     /// Rewrites just the `bookmarked` frontmatter flag, re-reading the file to preserve its
     /// current body/tags without requiring the caller to hold a full `Note`.
+    ///
+    /// - Parameters:
+    ///   - isBookmarked: New flag value (`false` removes the `bookmarked` key).
+    ///   - fileURL: Location of the `.md` file.
+    /// - Throws: Read/write errors, or `CocoaError(.fileReadCorruptFile)` if the frontmatter
+    ///   can't be parsed.
     func setBookmarked(_ isBookmarked: Bool, at fileURL: URL) throws {
         let content = try String(contentsOf: fileURL, encoding: .utf8)
         guard let parsed = FrontmatterParser.parse(content) else {
@@ -197,11 +280,25 @@ struct FileService: FileServicing {
         try newContent.write(to: fileURL, atomically: true, encoding: .utf8)
     }
 
+    /// Moves the note's file to the Trash (recoverable), rather than deleting it permanently.
+    ///
+    /// - Parameter metadata: The note to delete; only its ``NoteMetadata/fileURL`` is used.
+    /// - Throws: File-system errors from `FileManager.trashItem(at:resultingItemURL:)`.
     func deleteNote(_ metadata: NoteMetadata) throws {
         try FileManager.default.trashItem(at: metadata.fileURL, resultingItemURL: nil)
     }
 
     /// Renames the note file on disk and returns updated metadata.
+    ///
+    /// Only moves the file (same directory, `<newName>.md`); file contents — including the
+    /// `uid` — are untouched, and wikilinks in other notes are *not* rewritten (that cascade is
+    /// done by ``NoteStore/renameNote(_:to:onComplete:)``). No validation is done here.
+    ///
+    /// - Parameters:
+    ///   - metadata: The note to rename.
+    ///   - newName: New filename without `.md`.
+    /// - Returns: `metadata` with updated ``NoteMetadata/filename`` and ``NoteMetadata/fileURL``.
+    /// - Throws: File-system errors, e.g. if a file with the new name already exists.
     func renameNote(_ metadata: NoteMetadata, to newName: String) throws -> NoteMetadata {
         let newURL = metadata.fileURL
             .deletingLastPathComponent()
@@ -215,11 +312,13 @@ struct FileService: FileServicing {
 
     // MARK: - Private
 
+    /// `UserDefaults` key under which the custom folder's bookmark data is stored.
     private static let customBookmarkKey = "customNotesDirectoryBookmark"
+    /// Custom folder currently under security-scoped access in this process (process-wide cache).
     private static var activeCustomURL: URL?
 
-    // `.withSecurityScope` bookmarks are a macOS-only concept (iOS apps are always
-    // sandboxed to their container, so plain bookmarks are sufficient there).
+    /// `.withSecurityScope` bookmarks are a macOS-only concept (iOS apps are always
+    /// sandboxed to their container, so plain bookmarks are sufficient there).
     private static var bookmarkCreationOptions: URL.BookmarkCreationOptions {
         #if os(macOS)
         return .withSecurityScope
@@ -228,6 +327,7 @@ struct FileService: FileServicing {
         #endif
     }
 
+    /// Resolution counterpart of `bookmarkCreationOptions` (`.withSecurityScope` on macOS only).
     private static var bookmarkResolutionOptions: URL.BookmarkResolutionOptions {
         #if os(macOS)
         return .withSecurityScope
@@ -236,6 +336,9 @@ struct FileService: FileServicing {
         #endif
     }
 
+    /// Resolves the stored custom-folder bookmark, starts security-scoped access, and caches it
+    /// in `activeCustomURL`. Refreshes the bookmark if it is stale.
+    /// - Returns: The custom folder, or `nil` if none is stored or it can't be resolved.
     private static func resolveCustomNotesDirectory() -> URL? {
         guard let data = UserDefaults.standard.data(forKey: customBookmarkKey) else { return nil }
         var isStale = false
@@ -251,6 +354,8 @@ struct FileService: FileServicing {
         return url
     }
 
+    /// `<default ubiquity container>/Documents` (created if missing), or `nil` when iCloud is
+    /// unavailable. **May block** for a long time on first access.
     private static func icloudNotesURL() -> URL? {
         guard let container = FileManager.default.url(
             forUbiquityContainerIdentifier: nil
@@ -260,6 +365,8 @@ struct FileService: FileServicing {
         return url
     }
 
+    /// `~/Documents/MCP Notes` (inside the sandbox container on sandboxed builds), created if
+    /// missing. Used when no custom folder is set and iCloud is unavailable.
     private static func localFallbackURL() -> URL {
         let documents = FileManager.default
             .urls(for: .documentDirectory, in: .userDomainMask)[0]

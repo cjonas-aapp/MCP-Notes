@@ -1,17 +1,34 @@
 import SpriteKit
 
-// Workaround for a SpriteKit bug on macOS: when a SwiftUI Window scene is closed
-// (hidden via orderOut:), SpriteKit stops the display link internally but does NOT
-// go through the isPaused setter, leaving the property stuck at false. On reopen
-// (orderFront:), setting isPaused = false is then a no-op (false → false) and the
-// display link never restarts. Fix: explicitly set isPaused = true when the window
-// is hidden so the next unpause is a real true → false transition.
+/// `SKView` subclass hosting ``GraphSKScene`` in the wikilink graph window, with a workaround
+/// that restarts SpriteKit's display link when the window is reopened.
+///
+/// Workaround for a SpriteKit bug on macOS: when a SwiftUI Window scene is closed
+/// (hidden via orderOut:), SpriteKit stops the display link internally but does NOT
+/// go through the isPaused setter, leaving the property stuck at false. On reopen
+/// (orderFront:), setting isPaused = false is then a no-op (false → false) and the
+/// display link never restarts. Fix: explicitly set isPaused = true when the window
+/// is hidden so the next unpause is a real true → false transition.
+///
+/// Visibility transitions are detected via `NSWindow.didChangeOcclusionStateNotification`
+/// (comparing `isVisible` against `wasVisible`); additionally the view unpauses whenever its
+/// window becomes key. **macOS-only**.
 final class GraphSKView: SKView {
+    /// Called when the window goes from hidden to visible (after the display link restart);
+    /// used by the representable to reload the graph data.
     var onWindowBecomeVisible: (() -> Void)?
+    /// `NSWindow.didBecomeKeyNotification` observer token; unpauses the view.
     private var keyObserver: Any?
+    /// `NSWindow.didChangeOcclusionStateNotification` observer token; drives the pause/unpause workaround.
     private var occlusionObserver: Any?
+    /// Window visibility at the last occlusion notification, to detect hidden↔visible transitions.
     private var wasVisible: Bool = false
 
+    /// Re-registers the window observers for the new window (removing any previous ones).
+    ///
+    /// On hidden → visible: sets `isPaused = false`, re-presents the current scene and calls
+    /// ``onWindowBecomeVisible``. On visible → hidden: sets `isPaused = true` so the next
+    /// unpause is a real state change that restarts the display link.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if let o = keyObserver { NotificationCenter.default.removeObserver(o); keyObserver = nil }

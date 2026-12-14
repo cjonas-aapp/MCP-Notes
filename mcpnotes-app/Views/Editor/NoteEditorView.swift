@@ -1,17 +1,47 @@
 import SwiftUI
 
+/// Detail pane that loads, edits, and autosaves a single note.
+///
+/// Shown by `ContentView` for the selected note and by the standalone-note `WindowGroup(for: UUID.self)`.
+/// Hosts ``MarkdownEditorView`` with a ``FrontmatterView`` header (filename rename + tags) and the
+/// editor toolbar (back/forward navigation, formatting via ``TextFormatProxy``, wikilink insertion
+/// via ``WikilinkPickerView``, delete, bookmark, share). Shared by macOS and iOS.
+///
+/// ## Lifecycle and identity
+/// Takes only ``NoteMetadata``; the full note body is loaded from disk via
+/// ``NoteStore/loadFullNote(_:)`` in `.task(id:)`. Both call sites apply `.id(note.id)`, so switching
+/// to a different note tears down this view and its `@State` ``EditorViewModel`` rather than reusing
+/// them — that is what releases the previous note's body. `onChange(of: noteMetadata)` therefore only
+/// fires for external changes to the *same* note.
+///
+/// ## Saving
+/// Body/tag edits call ``EditorViewModel/scheduleAutosave()`` (1 s debounce). The save closure looks
+/// the note up fresh in ``NoteStore/notes`` by id so a rename between edits is reflected in the saved
+/// `fileURL`/`filename`, then writes through ``NoteStore/updateNote(_:)``. Pending saves are flushed
+/// before a rename and on disappear, and cancelled before deletion.
 struct NoteEditorView: View {
+    /// The single source of truth for all notes.
     @Environment(NoteStore.self) private var store
+    /// Metadata of the note being edited. Updates for the same note arrive when it changes on disk.
     let noteMetadata: NoteMetadata
 
+    /// Editor state (body, tags, dirty flag) and the autosave task for this note.
     @State private var viewModel = EditorViewModel()
+    /// Whether the delete confirmation dialog is shown.
     @State private var showDeleteConfirmation = false
+    /// Bridge from toolbar buttons to the platform text view's formatting handlers.
     @State private var formatProxy = TextFormatProxy()
+    /// Whether the wikilink picker popover is shown.
     @State private var showWikilinkPicker = false
+    /// In-progress filename edit in the header; kept in sync with the note's filename while not editing.
     @State private var draftFilename: String = ""
+    /// Whether the header's filename field is in edit mode.
     @State private var isEditingFilename = false
+    /// `true` while ``NoteStore/renameNote(_:to:onComplete:)`` (including the wikilink cascade) runs.
     @State private var isRenamingInProgress = false
+    /// Number of wikilinks updated by the last rename; shown for 4 s, then reset to `nil`.
     @State private var wikilinkRenameCount: Int? = nil
+    /// Task that clears ``wikilinkRenameCount`` after the feedback delay; cancelled on a new rename.
     @State private var renameMessageTask: Task<Void, Never>? = nil
 
     var body: some View {
@@ -103,6 +133,7 @@ struct NoteEditorView: View {
 
     // MARK: - Toolbar
 
+    /// Placement of the back/forward buttons: `.topBarLeading` on iOS, `.navigation` on macOS.
     private var navigationPlacement: ToolbarItemPlacement {
         #if os(iOS)
         .topBarLeading
@@ -111,6 +142,9 @@ struct NoteEditorView: View {
         #endif
     }
 
+    /// Editor toolbar: browser-style back/forward over ``NoteStore`` history, a "Format" control
+    /// group routed through ``formatProxy`` (bold, italic, strikethrough, code, bullet/numbered list,
+    /// wikilink picker), and primary actions (delete with confirmation, bookmark toggle, share body).
     @ToolbarContentBuilder
     private var editorToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: navigationPlacement) {

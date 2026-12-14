@@ -1,15 +1,52 @@
 import SwiftUI
 
+/// Progress of the current (or last) import run in ``ImportSettingsView``.
 private enum ImportState: Equatable {
+    /// No import has run since the view appeared; no status row is shown.
     case idle
+    /// Import in progress. `total == 0` means the note list is still being fetched
+    /// (Apple Notes: "Connecting to Apple Notes…").
     case importing(done: Int, total: Int)
+    /// Finished. `skipped` counts files/notes that threw while being read or written.
     case done(imported: Int, skipped: Int)
+    /// Aborted before importing anything; the associated value is a user-facing message.
     case failed(String)
 }
 
+/// The "Import" tab of ``SettingsView``: bulk-imports notes from a Markdown folder or directly
+/// from Apple Notes into the current notes folder.
+///
+/// ## Flows
+/// 1. **Markdown folder** — the user picks a folder with `NSOpenPanel`; every `.md` file is
+///    collected recursively. Existing YAML frontmatter tags are kept (via ``FrontmatterParser``,
+///    or a lenient fallback parser), local images referenced by the note are copied alongside
+///    and rewritten to `![[filename]]` embeds.
+/// 2. **Apple Notes** — launches Notes if needed, fetches every note (title, HTML body, folder)
+///    with a single `NSAppleScript`, converts the HTML to Markdown with regular expressions, and
+///    uses the folder name as the only tag (except the default "Notes" folder).
+///
+/// Every imported note gets a fresh `uid` and a filename sanitized to the same allowlist as
+/// ``NoteFilenameValidator`` (max 200 characters), de-duplicated with a numeric suffix.
+///
+/// ## Writes bypass FileService/NoteStore (documented exception)
+/// Imported files are new notes, not updates to notes tracked by ``NoteStore``, so this view
+/// writes them directly into ``FileService/notesDirectoryURL`` with
+/// `String.write(to:atomically:encoding:)` instead of going through ``FileService``. The store
+/// picks them up through its directory watcher (debounced external reload), which also
+/// schedules them for indexing.
+///
+/// ## Apple Events
+/// `NSAppleScript` must run on the main thread (this view is main-actor isolated) and targets
+/// Notes by bundle id (`tell application id "com.apple.Notes"`), not by name. The sandboxed app
+/// needs both `automation.apple-events` and `temporary-exception.apple-events` entitlements on
+/// macOS 26; a denied TCC prompt surfaces as AppleScript error -1743.
+///
+/// **macOS-only**.
 struct ImportSettingsView: View {
+    /// Drives the status row and disables both import buttons while an import is running.
     @State private var importState: ImportState = .idle
 
+    /// `true` while ``importState`` is `.importing`.
     private var isImporting: Bool {
         guard case .importing = importState else { return false }
         return true
@@ -44,6 +81,8 @@ struct ImportSettingsView: View {
         .formStyle(.grouped)
     }
 
+    /// Status row rendered for every non-idle ``importState``: spinner with progress, success
+    /// (green), partial success with skipped count (orange), or failure message (red).
     @ViewBuilder
     private var importStatusRow: some View {
         switch importState {
@@ -77,6 +116,10 @@ struct ImportSettingsView: View {
 
     // MARK: - Markdown folder import
 
+    /// Shows a modal folder picker and, if the user confirms, starts ``performImport(from:recursive:extensions:)``.
+    /// - Parameters:
+    ///   - recursive: Whether to descend into subfolders.
+    ///   - extensions: Lowercased file extensions (without dot) to import.
     private func selectAndImport(recursive: Bool, extensions: [String]) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -88,6 +131,17 @@ struct ImportSettingsView: View {
         Task { await performImport(from: url, recursive: recursive, extensions: extensions) }
     }
 
+    /// Imports every matching file under `sourceURL` into the notes folder, updating
+    /// ``importState`` as it goes.
+    ///
+    /// Refuses to import from the notes folder itself (would duplicate every note). Progress is
+    /// published and the main actor yielded every 10 files so the UI stays responsive. Per-file
+    /// failures are counted as skipped rather than aborting the run. A single image cache is
+    /// shared across the batch so attachments referenced by several notes are copied once.
+    /// - Parameters:
+    ///   - sourceURL: Folder chosen by the user.
+    ///   - recursive: Whether to descend into subfolders.
+    ///   - extensions: Lowercased file extensions to import.
     private func performImport(from sourceURL: URL, recursive: Bool, extensions: [String]) async {
         let destDir = FileService.notesDirectoryURL
         if sourceURL.resolvingSymlinksInPath() == destDir.resolvingSymlinksInPath() {
@@ -124,6 +178,12 @@ struct ImportSettingsView: View {
         importState = .done(imported: imported, skipped: skipped)
     }
 
+    /// Lists the regular files under `root` whose extension is in `extensions`.
+    ///
+    /// Hidden files are skipped; in recursive mode package contents (e.g. `.app`, `.textbundle`)
+    /// are skipped as well.
+    /// - Returns: Matching file URLs in enumeration order.
+    /// - Throws: Errors from `FileManager.contentsOfDirectory` (non-recursive mode only).
     private func collectFiles(from root: URL, recursive: Bool, extensions: [String]) throws -> [URL] {
         let fm = FileManager.default
         if recursive {
@@ -149,6 +209,17 @@ struct ImportSettingsView: View {
         }
     }
 
+    /// Converts one source file into an app note and writes it to `destDir`.
+    ///
+    /// Tags/body come from: HTML conversion for `.html` files, ``FrontmatterParser`` when the file
+    /// has valid app-style frontmatter, otherwise ``extractTagsAndBody(from:)``. Any existing
+    /// `uid` is discarded and a new one generated. Writes directly to disk (see the type
+    /// discussion for why this bypasses ``FileService``).
+    /// - Parameters:
+    ///   - source: File to import.
+    ///   - destDir: Notes folder.
+    ///   - copiedImages: Batch-wide cache of source image path → copied filename.
+    /// - Throws: Read (non-UTF-8 etc.) or write errors; the caller counts them as skipped.
     private func importFile(at source: URL, to destDir: URL, copiedImages: inout [String: String]) throws {
         let raw = try String(contentsOf: source, encoding: .utf8)
         let baseName = sanitizeFilename(source.deletingPathExtension().lastPathComponent)
@@ -181,6 +252,16 @@ struct ImportSettingsView: View {
     /// `destDir` and rewrites the references to the app's `![[name]]` embed format so they render.
     /// `copiedImages` is shared across the whole import batch so an attachment referenced by
     /// multiple notes is only copied once.
+    ///
+    /// Remote (`http(s)://`) and `data:` references are left untouched, as are references to
+    /// files that don't exist or (for `![alt](path)`) don't have an image extension in
+    /// ``importableImageExtensions``. Copied files get a sanitized, collision-free name.
+    /// - Parameters:
+    ///   - body: Markdown body of the note being imported.
+    ///   - sourceDir: Folder of the source note; relative references are resolved against it.
+    ///   - destDir: Notes folder images are copied into.
+    ///   - copiedImages: Batch-wide cache of source image path → copied filename.
+    /// - Returns: The body with rewritten image references.
     private func importImages(
         referencedIn body: String,
         sourceDir: URL,
@@ -246,10 +327,21 @@ struct ImportSettingsView: View {
         return mutable as String
     }
 
+    /// Matches a standard Markdown image `![alt](target)`; capture group 1 is the target
+    /// (which may include a trailing title, stripped by the caller).
     private static let markdownImageRx = try! NSRegularExpression(
         pattern: #"!\[[^\]\n]*\]\(([^)\n]+)\)"#)
+    /// Extensions (lowercased) treated as images when rewriting `![alt](path)` references.
     private static let importableImageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "tiff", "bmp"]
 
+    /// Lenient fallback frontmatter parser for files ``FrontmatterParser`` rejects
+    /// (e.g. frontmatter from other apps without a `uid`).
+    ///
+    /// Recognizes `tags:` as an inline list (`[a, b]`) or a YAML block list (`- a` lines);
+    /// all other frontmatter keys are dropped.
+    /// - Parameter content: Raw file contents.
+    /// - Returns: Extracted tags and the body after the closing `---`; if there is no complete
+    ///   frontmatter block, no tags and the whole content as body.
     private func extractTagsAndBody(from content: String) -> (tags: [String], body: String) {
         let lines = content.components(separatedBy: "\n")
         guard lines.first?.trimmingCharacters(in: .whitespaces) == "---" else {
@@ -294,6 +386,9 @@ struct ImportSettingsView: View {
         return (tags, body)
     }
 
+    /// Reduces `name` to the filename allowlist used by ``NoteFilenameValidator`` (Unicode
+    /// letters, digits, space, `-`, `_`, `.`), trims whitespace and truncates to 200 characters.
+    /// - Returns: The sanitized name, or `"Imported Note"` if nothing remains.
     private func sanitizeFilename(_ name: String) -> String {
         let allowed: CharacterSet = .letters.union(.decimalDigits).union(CharacterSet(charactersIn: " -_."))
         var sanitized = String(name.unicodeScalars.filter { allowed.contains($0) }.map(Character.init))
@@ -302,6 +397,8 @@ struct ImportSettingsView: View {
         return String(sanitized.prefix(200))
     }
 
+    /// Returns `dir/name.md`, or `dir/name N.md` with the smallest `N ≥ 1` that doesn't exist yet,
+    /// so imports never overwrite existing notes.
     private func uniqueDestination(name: String, in dir: URL) -> URL {
         var filename = name
         var url = dir.appendingPathComponent("\(filename).md")
@@ -316,6 +413,12 @@ struct ImportSettingsView: View {
 
     // MARK: - Apple Notes direct import
 
+    /// Imports every note from Apple Notes into the notes folder, updating ``importState``.
+    ///
+    /// Launches Notes (by bundle id) and waits 2 s if it isn't running, fails if it isn't
+    /// installed, then fetches all notes synchronously via ``fetchAppleNotes()`` on the main
+    /// actor (which may trigger the Automation TCC prompt). Notes are written one by one with
+    /// progress published every 10 notes; per-note failures are counted as skipped.
     private func performAppleNotesImport() async {
         importState = .importing(done: 0, total: 0)
 
@@ -358,6 +461,15 @@ struct ImportSettingsView: View {
         importState = .done(imported: imported, skipped: skipped)
     }
 
+    /// Runs an AppleScript that returns `{name, body, folderName}` for every note in every folder
+    /// of Apple Notes.
+    ///
+    /// Must be called on the main thread (`NSAppleScript` requirement; satisfied by the view's
+    /// main-actor isolation). Targets Notes by bundle id rather than by name. Blocks until the
+    /// script finishes, which can take a while for large libraries.
+    /// - Returns: One ``AppleNoteData`` per note; the body is Apple Notes' HTML.
+    /// - Throws: ``ImportError/permissionDenied`` for AppleScript error -1743 (Automation access
+    ///   denied), otherwise ``ImportError/scriptFailed(_:)`` with the script's error message.
     private func fetchAppleNotes() throws -> [AppleNoteData] {
         let source = """
         tell application id "com.apple.Notes"
@@ -395,6 +507,11 @@ struct ImportSettingsView: View {
         return notes
     }
 
+    /// Converts one Apple Notes note to Markdown and writes it to `destDir` with a fresh `uid`.
+    ///
+    /// The folder name becomes the single tag unless it is empty or the default "Notes" folder.
+    /// Writes directly to disk (documented exception to going through ``FileService``).
+    /// - Throws: Write errors; the caller counts them as skipped.
     private func importAppleNote(_ note: AppleNoteData, to destDir: URL) throws {
         let baseName = sanitizeFilename(note.title.isEmpty ? "Imported Note" : note.title)
         let tags: [String] = {
@@ -408,6 +525,14 @@ struct ImportSettingsView: View {
         try content.write(to: destURL, atomically: true, encoding: .utf8)
     }
 
+    /// Best-effort, regex-based HTML → Markdown conversion for Apple Notes bodies (and `.html` files).
+    ///
+    /// Handles bold/italic/strikethrough, links, list items (always as `- `, ordered lists
+    /// included), line breaks, `div`/`p` blocks and common HTML entities; strips every other tag
+    /// and collapses runs of 3+ newlines. Not a full HTML parser — nested or malformed markup,
+    /// tables and embedded images are not preserved.
+    /// - Parameter html: Source HTML.
+    /// - Returns: Markdown text with leading/trailing newlines trimmed.
     private func convertHTMLToMarkdown(_ html: String) -> String {
         var text = html
         text = text.replacingOccurrences(of: "<head>[\\s\\S]*?</head>", with: "", options: .regularExpression)
@@ -446,16 +571,24 @@ struct ImportSettingsView: View {
     }
 }
 
+/// One note as returned by the Apple Notes AppleScript in `ImportSettingsView`.
 private struct AppleNoteData: Sendable {
+    /// Note title (Apple Notes `name`); may be empty.
     let title: String
+    /// Note body as HTML (Apple Notes `body`).
     let html: String
+    /// Name of the containing Apple Notes folder; used as the imported note's tag.
     let folder: String
 }
 
+/// Errors raised by the Apple Notes import.
 private enum ImportError: LocalizedError {
+    /// The AppleScript could not be created or failed; carries the script's error message.
     case scriptFailed(String)
+    /// The user denied Automation access to Notes (AppleScript error -1743).
     case permissionDenied
 
+    /// User-facing message shown in the import status row.
     var errorDescription: String? {
         switch self {
         case .scriptFailed(let msg): return msg

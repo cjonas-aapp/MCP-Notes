@@ -2,41 +2,89 @@ import Foundation
 import SQLite3
 import USearch
 
+/// One `rag_search` hit after fusing vector and BM25 rankings.
 struct HybridSearchResult: Sendable {
+    /// The note's `uid`.
     let uuid: UUID
+    /// Best-chunk cosine similarity (0–1) of the note to the query.
     let vectorScore: Float
+    /// 1-based position in the vector ranking.
     let vectorRank: Int
+    /// 1-based position in the BM25 ranking; `nil` = not in the BM25 top-N (`limit * 5`).
     let bm25Rank: Int?      // nil = not in BM25 top-N
+    /// Reciprocal rank fusion score: `1/(60 + vectorRank) + 1/(60 + (bm25Rank ?? limit * 10))`.
     let hybridScore: Double
 }
 
+/// Read-only access to the RAG index for ``NotesToolHandler``.
+///
+/// Abstracted so tool handlers can be tested with a mock; ``RAGSearcher`` is the production
+/// conformance.
 protocol RAGSearching: Actor {
+    /// Whether the vector index is loaded and non-empty (reloading it first if the app rewrote it).
+    /// Index-backed tools fall back to file scans, or return an error, when this is `false`.
     var isReady: Bool { get }
+    /// Semantic search: note IDs with best-chunk cosine similarity, highest first.
     func searchRanked(query: String, limit: Int) async throws -> [(uuid: UUID, score: Float)]
+    /// Vector results fused with BM25 ranks via reciprocal rank fusion, best first.
     func searchRankedHybrid(query: String, limit: Int) async throws -> [HybridSearchResult]
+    /// Every tag with its note count, sorted by tag.
     func allTags() async -> [(tag: String, count: Int)]
+    /// Notes with an exact tag, sorted by filename.
     func notes(forTag tag: String) async -> [(uuid: UUID, filename: String)]
+    /// Notes that `noteID` links to via resolved wikilinks, sorted by filename.
     func outgoingLinks(from noteID: UUID) async -> [(uuid: UUID, filename: String)]
+    /// Notes linking to `noteID`, sorted by filename.
     func incomingLinks(to noteID: UUID) async -> [(uuid: UUID, filename: String)]
 }
 
-/// Loads the vector index built by the main app and runs semantic search queries.
-/// The index lives in the sandboxed app container — this actor finds it automatically.
+/// Read-only client of the RAG index built by the main app's `NoteIndexer`, used by the
+/// `rag_search`, `list_tags`, `list_notes_by_tag` and `get_note_links` tools.
+///
+/// Reads `notes.usearch` (USearch HNSW vectors, 384-dim cosine) and `notes-index.db` (SQLite:
+/// chunk mappings, FTS5, tags, filenames, links) from `mcpnotes/rag/` in the `group.mcp-notes`
+/// app-group container (Application Support fallback) — the same location the app writes, so it
+/// is found automatically. The server never writes to the index. The vector index is reloaded
+/// whenever the `.usearch` file's modification date changes; SQLite queries open a fresh
+/// read-only connection each time, so they always see the app's latest commits.
+///
+/// **Query embedding.** Queries are embedded with the e5 `"query: "` prefix via the
+/// `mcpnotes-embeddings` XPC service. It first connects to the mach service
+/// `group.mcp-notes.embeddings`; if that call fails it falls back to the XPC service name
+/// `mcpnotes-embeddings` and stays on the fallback until the connection is invalidated. The
+/// connection is closed after 60 s of idle so the service process can exit and free its model
+/// memory.
+///
+/// ``currentIndexVersion`` must match the app's `NoteIndexer` index version, otherwise the index
+/// is treated as unavailable. **macOS-only.**
 actor RAGSearcher: RAGSearching {
 
+    /// multilingual-e5-small embedding dimension; must match the app's index.
     private static let dimensions: UInt32 = 384
+    /// Must equal the app's `NoteIndexer.currentIndexVersion`; a mismatch leaves the index unloaded.
     private static let currentIndexVersion = 8
 
+    /// The loaded USearch index (empty if the index is missing or the version mismatches).
     nonisolated(unsafe) private var vectorIndex: USearchIndex = .make(metric: .cos, dimensions: 384, connectivity: 16, quantization: .F32)
+    /// Chunk key → note `uid`, loaded from `note_chunks`.
     nonisolated(unsafe) private var keyToUUID: [UInt64: UUID] = [:]
+    /// Filesystem path of `notes.usearch`.
     private let indexPath: String
+    /// URL of `notes-index.db`.
     private let dbURL: URL
+    /// Modification date of `notes.usearch` at last load; a change triggers a reload.
     nonisolated(unsafe) private var indexModDate: Date?
+    /// Test-injected embedder replacing the XPC service; `nil` in production.
     private let customEmbedder: ((String) async throws -> [Float])?
+    /// The live embeddings XPC connection, if any.
     private var xpcConnection: NSXPCConnection?
+    /// The pending 60 s idle-close timer.
     private var idleCloseTask: Task<Void, Never>?
+    /// `true` to connect via the mach service `group.mcp-notes.embeddings`; set to `false` after a
+    /// failed call (falling back to service name `mcpnotes-embeddings`) and reset on invalidation.
     private var preferMachService = true
 
+    /// Loads the index from the shared app-group RAG directory.
     init() {
         let dir = Self.ragDirectory
         indexPath = dir.appendingPathComponent("notes.usearch").path
@@ -47,6 +95,10 @@ actor RAGSearcher: RAGSearching {
     }
 
     /// Loads the index from a custom directory. Used in tests to avoid touching the app container.
+    ///
+    /// - Parameters:
+    ///   - storageDirectory: Directory containing `notes.usearch` and `notes-index.db`.
+    ///   - embedder: Optional replacement for XPC embedding.
     init(storageDirectory: URL, embedder: ((String) async throws -> [Float])? = nil) {
         indexPath = storageDirectory.appendingPathComponent("notes.usearch").path
         dbURL = storageDirectory.appendingPathComponent("notes-index.db")
@@ -55,11 +107,19 @@ actor RAGSearcher: RAGSearching {
         indexModDate = (try? FileManager.default.attributesOfItem(atPath: indexPath))?[.modificationDate] as? Date
     }
 
+    /// `true` if the vector index has at least one vector; reloads from disk first if the app has
+    /// rewritten `notes.usearch` since the last load.
     var isReady: Bool {
         reloadIfNeeded()
         return vectorIndex.count > 0
     }
 
+    /// Embeds the query and returns notes by best-chunk cosine similarity, highest first.
+    ///
+    /// Fetches `limit * 5` chunk vectors so enough distinct notes survive grouping.
+    ///
+    /// - Returns: At most `limit` notes; empty if the index has no vectors.
+    /// - Throws: Embedding/XPC errors.
     func searchRanked(query: String, limit: Int) async throws -> [(uuid: UUID, score: Float)] {
         guard vectorIndex.count > 0 else { return [] }
         let queryVector = try await embed("query: \(query)")
@@ -77,6 +137,14 @@ actor RAGSearcher: RAGSearching {
             .map { (uuid: $0.key, score: $0.value) }
     }
 
+    /// Hybrid search: vector top-`limit` re-ranked by reciprocal rank fusion (k = 60) with the BM25
+    /// rank from the top `limit * 5` FTS5 matches.
+    ///
+    /// Only notes in the vector top-`limit` are candidates; notes missing from the BM25 list get a
+    /// penalty rank of `limit * 10`.
+    ///
+    /// - Returns: At most `limit` results, highest ``HybridSearchResult/hybridScore`` first.
+    /// - Throws: Embedding/XPC errors.
     func searchRankedHybrid(query: String, limit: Int) async throws -> [HybridSearchResult] {
         guard vectorIndex.count > 0 else { return [] }
         let vectorResults = try await searchRanked(query: query, limit: limit)
@@ -104,6 +172,7 @@ actor RAGSearcher: RAGSearching {
 
     // MARK: - Private: disk loading
 
+    /// Reloads vectors and key mappings if `notes.usearch`'s modification date changed.
     private func reloadIfNeeded() {
         let attrs = try? FileManager.default.attributesOfItem(atPath: indexPath)
         let current = attrs?[.modificationDate] as? Date
@@ -114,6 +183,13 @@ actor RAGSearcher: RAGSearching {
         loadFromSQLite(dbURL: dbURL, indexPath: indexPath)
     }
 
+    /// Loads `notes.usearch` and the chunk-key → UUID mapping, provided the database's
+    /// `index_version` matches ``currentIndexVersion`` and the `.usearch` file exists.
+    ///
+    /// Unlike the app, performs no integrity checks or `pending_removes` replay; stale keys simply
+    /// map to no note.
+    ///
+    /// - Returns: `true` if the index was loaded.
     @discardableResult
     private nonisolated func loadFromSQLite(dbURL: URL, indexPath: String) -> Bool {
         var db: OpaquePointer?
@@ -147,8 +223,10 @@ actor RAGSearcher: RAGSearching {
         return true
     }
 
+    /// `mcpnotes/rag` in the `group.mcp-notes` app-group container, or in Application Support if
+    /// the group container is unavailable — mirrors the app's `NoteIndexer` default.
     private static var ragDirectory: URL {
-        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.mcp-notes") {
+        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.app.ackermann.mcp-notes") {
             return group.appendingPathComponent("mcpnotes/rag")
         }
         let appSupport = FileManager.default
@@ -156,6 +234,7 @@ actor RAGSearcher: RAGSearching {
         return appSupport.appendingPathComponent("mcpnotes/rag")
     }
 
+    /// FTS5 BM25 search over filename, tags and body; returns 1-based ranks, best first.
     private func bm25Ranked(query: String, limit: Int) -> [(uuid: UUID, rank: Int)] {
         let sanitized = sanitizeFTSQuery(query)
         guard !sanitized.isEmpty else { return [] }
@@ -183,6 +262,7 @@ actor RAGSearcher: RAGSearching {
         return results
     }
 
+    /// Every tag with its note count from `note_tags`, sorted by tag.
     func allTags() async -> [(tag: String, count: Int)] {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { return [] }
@@ -198,6 +278,7 @@ actor RAGSearcher: RAGSearching {
         return results
     }
 
+    /// Notes with an exact tag from `note_tags` joined with `note_meta`, sorted by filename.
     func notes(forTag tag: String) async -> [(uuid: UUID, filename: String)] {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { return [] }
@@ -221,6 +302,7 @@ actor RAGSearcher: RAGSearching {
         return results
     }
 
+    /// Resolved wikilink targets of `noteID` from `note_links`, sorted by filename.
     func outgoingLinks(from noteID: UUID) async -> [(uuid: UUID, filename: String)] {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { return [] }
@@ -244,6 +326,7 @@ actor RAGSearcher: RAGSearching {
         return results
     }
 
+    /// Notes whose wikilinks resolve to `noteID`, sorted by filename.
     func incomingLinks(to noteID: UUID) async -> [(uuid: UUID, filename: String)] {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else { return [] }
@@ -267,6 +350,7 @@ actor RAGSearcher: RAGSearching {
         return results
     }
 
+    /// Strips FTS5 operator characters and collapses whitespace (same as the app's `IndexDatabase`).
     private func sanitizeFTSQuery(_ raw: String) -> String {
         let stripped = raw.unicodeScalars.filter { !"\"*()-^:\\".contains(Character($0)) }
         return String(String.UnicodeScalarView(stripped))
@@ -277,6 +361,10 @@ actor RAGSearcher: RAGSearching {
 
     // MARK: - Private: embedding
 
+    /// Embeds via the test embedder if injected, otherwise via XPC — retrying once over the
+    /// `mcpnotes-embeddings` service name if the mach-service attempt fails.
+    ///
+    /// - Throws: The error from the fallback attempt (or the first error if already on the fallback).
     private func embed(_ text: String) async throws -> [Float] {
         if let custom = customEmbedder { return try await custom(text) }
         do {
@@ -289,6 +377,10 @@ actor RAGSearcher: RAGSearching {
         }
     }
 
+    /// Performs one embedding round-trip over the current XPC connection.
+    ///
+    /// - Throws: The XPC error, or ``EmbeddingError/xpcFailed`` if the proxy cast fails or the
+    ///   service replies `nil`.
     private func xpcEmbed(_ text: String) async throws -> [Float] {
         let conn = activeXPCConnection()
         return try await withCheckedThrowingContinuation { cont in
@@ -310,11 +402,13 @@ actor RAGSearcher: RAGSearching {
         }
     }
 
+    /// Re-arms the idle timer and returns the existing connection, or opens one using the
+    /// mach service or service name depending on ``preferMachService``.
     private func activeXPCConnection() -> NSXPCConnection {
         scheduleConnectionClose()
         if let conn = xpcConnection { return conn }
         let conn = preferMachService
-            ? NSXPCConnection(machServiceName: "group.mcp-notes.embeddings")
+            ? NSXPCConnection(machServiceName: "group.app.ackermann.mcp-notes.embeddings")
             : NSXPCConnection(serviceName: "mcpnotes-embeddings")
         conn.remoteObjectInterface = NSXPCInterface(with: EmbeddingXPCProtocol.self)
         conn.invalidationHandler = { [weak self] in
@@ -325,6 +419,7 @@ actor RAGSearcher: RAGSearching {
         return conn
     }
 
+    /// Restarts the 60 s idle timer that closes the XPC connection.
     private func scheduleConnectionClose() {
         idleCloseTask?.cancel()
         idleCloseTask = Task { [weak self] in
@@ -333,12 +428,14 @@ actor RAGSearcher: RAGSearching {
         }
     }
 
+    /// Invalidates and drops the current XPC connection.
     private func closeXPCConnection() {
         xpcConnection?.invalidate()
         xpcConnection = nil
         idleCloseTask = nil
     }
 
+    /// Clears connection state after invalidation and re-enables the mach-service preference.
     private func handleXPCInvalidated() {
         xpcConnection = nil
         idleCloseTask = nil

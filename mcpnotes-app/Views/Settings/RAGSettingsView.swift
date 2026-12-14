@@ -1,7 +1,19 @@
 import SwiftUI
 
+/// The "RAG" tab of ``SettingsView``: enables semantic search and shows the indexer's state.
+///
+/// Toggles the `ragEnabled` user default (read by ``SidebarView`` to gate the semantic "Related"
+/// search section) and displays ``NoteStore/indexingState`` as a status row. A "Re-index All
+/// Notes" button calls ``NoteStore/reindexAll()``, which clears the index and immediately
+/// enqueues every note (bypassing the usual per-note indexing debounce); it is disabled while
+/// indexing is in progress. A warning is shown when ``NoteStore/indexWasRecovered`` reports that
+/// the on-disk index failed its integrity checks and was rebuilt.
+///
+/// **macOS-only** (RAG and the embeddings XPC service do not exist on iOS).
 struct RAGSettingsView: View {
+    /// Source of indexing state and the re-index action.
     @Environment(NoteStore.self) private var store
+    /// Persisted RAG on/off switch, shared via `UserDefaults` with ``SidebarView``.
     @AppStorage("ragEnabled") private var ragEnabled = false
 
     var body: some View {
@@ -29,6 +41,8 @@ struct RAGSettingsView: View {
         .formStyle(.grouped)
     }
 
+    /// One status row per ``NoteStore/indexingState`` case: not started, progress
+    /// (`indexed / total` with a spinner), ready (indexed note count) or failed.
     @ViewBuilder
     private var indexerStatusRow: some View {
         switch store.indexingState {

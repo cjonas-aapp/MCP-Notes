@@ -3,10 +3,70 @@ import MCP
 import ImageIO
 import UniformTypeIdentifiers
 
+/// Defines and implements the MCP tools exposed by `mcpnotes-server`.
+///
+/// A caseless namespace. ``tools`` is returned for `tools/list`; ``call(_:service:searcher:)``
+/// dispatches `tools/call`. Handlers are stateless: file-based tools read notes fresh from disk
+/// through ``NotesService``, index-based tools query the app-built RAG index through
+/// ``RAGSearching``.
+///
+/// ## Conventions
+/// - Notes are identified by their frontmatter `uid` (a UUID string). List-style results are
+///   plain text, one note per line, formatted `uid:<UUID>  <filename>` (two spaces), sorted by
+///   filename unless noted otherwise.
+/// - Argument and lookup failures are returned as a text result with `isError: true` (not as a
+///   protocol error). An empty result set is a normal (non-error) text message such as
+///   `"No notes found."`.
+/// - Writes (`update_note`, `create_note`) go straight to the `.md` files; the running app
+///   detects them via its file watchers and re-indexes, so index-based tools may lag behind until
+///   the app has re-indexed (the app debounces indexing).
+///
+/// ## Tools
+/// - `list_notes` — no arguments. Every note, `uid:<UUID>  <filename>` per line. Empty vault:
+///   `"No notes found."`.
+/// - `list_notes_by_tag` — `tag` (string, required, exact case-sensitive match). Notes with that
+///   tag, same line format. Uses the RAG index's tag table when the index is ready, otherwise
+///   scans files. Errors: missing `tag`.
+/// - `list_tags` — no arguments. Every tag with its note count, `<tag> (<count>)` per line,
+///   sorted by tag. Index-backed when ready, otherwise scans files. Empty: `"No tags found."`.
+/// - `find_note` — `title` (string, required). Case-insensitive substring match on the filename.
+///   Same line format. Errors: missing `title`.
+/// - `search_notes` — `query` (string, required), `limit` (integer, default 10).
+///   Case-insensitive substring match against filename, body, or any tag. Lines are
+///   `uid:<UUID>  <filename> [tags: a, b]` (tag suffix only if tagged), sorted by filename and
+///   truncated to `limit`. Errors: missing `query`.
+/// - `get_note` — `uid` (string, required). Returns a text block
+///   `# <filename>\nuid: <UUID>\ntags: a, b` (or `tags: (none)`), a blank line, then the raw
+///   markdown body (frontmatter not included). Images embedded as `![[file.png]]` that exist in
+///   the notes directory are appended as image content blocks (see
+///   ``imageAttachments(in:service:)``). Errors: missing/invalid `uid`, note not found.
+/// - `update_note` — `uid` (string, required), `body` (string, required). Replaces the whole
+///   body; `uid`, tags and bookmark flag are preserved. Returns `"Note updated successfully."`.
+///   Errors: missing/invalid `uid`, missing `body`, note not found, write failure.
+/// - `create_note` — `title` (string, required, non-empty; used as filename), `tags` (array of
+///   strings, optional), `body` (string, optional). A numeric suffix is added if the filename is
+///   taken. Returns `"Created note '<filename>' with uid:<UUID>"`. Errors: missing/empty `title`,
+///   write failure.
+/// - `rag_search` — `query` (string, required), `limit` (integer, default 5). Hybrid search:
+///   vector similarity (multilingual-e5-small, query embedded via the embeddings XPC service)
+///   fused with FTS5 BM25 by reciprocal rank fusion. Lines are
+///   `v:<vectorRank> h:<bm25Rank or ->  score:<cosine, 3 decimals>  uid:<UUID>  <filename>  [tags: …]`,
+///   ordered by fused score. Errors: missing `query`; `isError` result if the index is not ready
+///   (RAG disabled in the app or not yet built). Embedding failures are thrown and surface as an
+///   MCP protocol error.
+/// - `get_note_links` — `uid` (string, required). Resolved `[[wikilinks]]` from the RAG index, as
+///   two sections `outgoing (this note links to):` and `incoming (notes linking to this note):`,
+///   each listing indented `uid:<UUID>  <filename>` lines or `(none)`. Returns empty sections if
+///   the index is unavailable. Errors: missing/invalid `uid`.
+///
+/// **macOS-only** (part of the `mcpnotes-server` target).
 enum NotesToolHandler {
 
     // MARK: - Tool definitions
 
+    /// The tool definitions (name, description, JSON input schema, annotations) advertised to MCP
+    /// clients via `tools/list`. Descriptions here are what the client's model sees; keep them in
+    /// sync with the behavior documented on ``NotesToolHandler``.
     static let tools: [Tool] = [
         Tool(
             name: "list_tags",
@@ -165,6 +225,14 @@ enum NotesToolHandler {
 
     // MARK: - Dispatch
 
+    /// Dispatches a `tools/call` request to the matching tool implementation.
+    ///
+    /// - Parameters:
+    ///   - params: The tool name and its JSON arguments (missing arguments are treated as `{}`).
+    ///   - service: File access to the notes directory.
+    ///   - searcher: Access to the app-built RAG index (vectors, FTS, tags, links).
+    /// - Returns: The tool result; validation and lookup failures are results with `isError: true`.
+    /// - Throws: `MCPError.methodNotFound` for an unknown tool name, or embedding errors from `rag_search`.
     static func call(_ params: CallTool.Parameters, service: NotesService, searcher: any RAGSearching) async throws -> CallTool.Result {
         switch params.name {
         case "list_tags":
@@ -194,6 +262,7 @@ enum NotesToolHandler {
 
     // MARK: - Tool implementations
 
+    /// `list_tags`: tag counts from the index when ready, otherwise computed from all note files.
     private static func listTags(service: NotesService, searcher: any RAGSearching) async -> CallTool.Result {
         if await searcher.isReady {
             let tags = await searcher.allTags()
@@ -212,6 +281,7 @@ enum NotesToolHandler {
         return text(lines.joined(separator: "\n"))
     }
 
+    /// `list_notes_by_tag`: notes carrying an exact tag, from the index when ready, otherwise from files.
     private static func listNotesByTag(_ args: [String: Value], service: NotesService, searcher: any RAGSearching) async -> CallTool.Result {
         guard let tag = args["tag"]?.stringValue else {
             return error("Missing required argument: tag")
@@ -230,6 +300,7 @@ enum NotesToolHandler {
         return text(lines.joined(separator: "\n"))
     }
 
+    /// `list_notes`: every note, sorted by filename.
     private static func listNotes(service: NotesService) -> CallTool.Result {
         let notes = service.loadAll()
             .sorted { $0.filename.localizedCompare($1.filename) == .orderedAscending }
@@ -240,6 +311,7 @@ enum NotesToolHandler {
         return text(lines.joined(separator: "\n"))
     }
 
+    /// `search_notes`: case-insensitive substring search over filename, body and tags.
     private static func searchNotes(_ args: [String: Value], service: NotesService) -> CallTool.Result {
         guard let query = args["query"]?.stringValue else {
             return error("Missing required argument: query")
@@ -267,6 +339,7 @@ enum NotesToolHandler {
         return text(lines.joined(separator: "\n"))
     }
 
+    /// `get_note`: header + raw body text block, followed by embedded image attachments.
     private static func getNote(_ args: [String: Value], service: NotesService) -> CallTool.Result {
         guard
             let uidString = args["uid"]?.stringValue,
@@ -290,6 +363,7 @@ enum NotesToolHandler {
         return CallTool.Result(content: content)
     }
 
+    /// `update_note`: replaces a note's body via ``NotesService/updateNote(uid:body:)``.
     private static func updateNote(_ args: [String: Value], service: NotesService) -> CallTool.Result {
         guard
             let uidString = args["uid"]?.stringValue,
@@ -308,6 +382,7 @@ enum NotesToolHandler {
         }
     }
 
+    /// `create_note`: creates a new note file via ``NotesService/createNote(title:tags:body:)``.
     private static func createNote(_ args: [String: Value], service: NotesService) -> CallTool.Result {
         guard let title = args["title"]?.stringValue, !title.isEmpty else {
             return error("Missing or empty required argument: title")
@@ -322,6 +397,7 @@ enum NotesToolHandler {
         }
     }
 
+    /// `find_note`: case-insensitive substring match on filenames.
     private static func findNote(_ args: [String: Value], service: NotesService) -> CallTool.Result {
         guard let title = args["title"]?.stringValue else {
             return error("Missing required argument: title")
@@ -337,6 +413,7 @@ enum NotesToolHandler {
         return text(lines.joined(separator: "\n"))
     }
 
+    /// `get_note_links`: outgoing wikilinks and backlinks for a note, read from the index's link table.
     private static func getNoteLinks(_ args: [String: Value], searcher: any RAGSearching) async -> CallTool.Result {
         guard let uidString = args["uid"]?.stringValue,
               let uid = UUID(uuidString: uidString) else {
@@ -359,6 +436,9 @@ enum NotesToolHandler {
         """)
     }
 
+    /// `rag_search`: hybrid vector + BM25 search; hits whose note file no longer exists are dropped.
+    ///
+    /// - Throws: Embedding errors from ``RAGSearching/searchRankedHybrid(query:limit:)``.
     private static func ragSearch(_ args: [String: Value], service: NotesService, searcher: any RAGSearching) async throws -> CallTool.Result {
         guard let query = args["query"]?.stringValue else {
             return error("Missing required argument: query")
@@ -388,10 +468,12 @@ enum NotesToolHandler {
 
     // MARK: - Helpers
 
+    /// Wraps `message` in a successful single-text-block result.
     private static func text(_ message: String) -> CallTool.Result {
         CallTool.Result(content: [.text(text: message, annotations: nil, _meta: nil)])
     }
 
+    /// Wraps `message` in a single-text-block result with `isError: true`.
     private static func error(_ message: String) -> CallTool.Result {
         CallTool.Result(
             content: [.text(text: message, annotations: nil, _meta: nil)],
@@ -401,25 +483,39 @@ enum NotesToolHandler {
 
     // MARK: - Embedded images
 
-    // Matches the ![[Pasted image ...png]] wikilink syntax the app inserts on image paste.
+    /// Matches the `![[Pasted image ...png]]` wikilink syntax the app inserts on image paste
+    /// (png, jpg, jpeg, gif, webp, tiff, bmp; case-insensitive). Capture group 1 is the filename,
+    /// resolved relative to the notes directory.
     private static let imageWikilinkRegex = try! NSRegularExpression(
         pattern: #"!\[\[([^\]\n]+\.(?:png|jpg|jpeg|gif|webp|tiff|bmp))\]\]"#,
         options: .caseInsensitive
     )
 
-    // Keeps a single oversized source file from being read into memory at all.
+    /// Keeps a single oversized source file from being read into memory at all (10 MB).
     private static let maxSourceFileBytes = 10 * 1024 * 1024
 
-    // Files at or below this size are attached as-is (original format preserved).
+    /// Files at or below this size are attached as-is (original format preserved).
     private static let downscaleThresholdBytes = 650_000
 
-    // MCP clients (e.g. Claude Desktop) reject tool results above ~1MB; leave headroom
-    // for the text block and JSON/base64 overhead by capping the combined image payload.
+    /// MCP clients (e.g. Claude Desktop) reject tool results above ~1MB; leave headroom
+    /// for the text block and JSON/base64 overhead by capping the combined image payload.
     private static let maxTotalImageBase64Bytes = 850_000
 
+    /// Longest-edge pixel sizes tried, largest first, when an image must be downscaled.
     private static let thumbnailMaxDimensions: [CGFloat] = [1568, 1200, 900, 600, 400]
+    /// JPEG qualities tried for each thumbnail size, highest first.
     private static let jpegQualities: [CGFloat] = [0.7, 0.5, 0.35, 0.2]
 
+    /// Builds image content blocks for the `![[image]]` embeds in a note body.
+    ///
+    /// Each distinct filename is attached once, in order of appearance, while the shared base64
+    /// budget (``maxTotalImageBase64Bytes``) lasts. Missing, unreadable, oversized or undecodable
+    /// files are skipped silently.
+    ///
+    /// - Parameters:
+    ///   - body: The raw markdown body.
+    ///   - service: Provides the notes directory that image filenames are resolved against.
+    /// - Returns: Base64 image content blocks (possibly empty).
     private static func imageAttachments(in body: String, service: NotesService) -> [Tool.Content] {
         let nsBody = body as NSString
         let matches = imageWikilinkRegex.matches(in: body, range: NSRange(location: 0, length: nsBody.length))
@@ -443,8 +539,12 @@ enum NotesToolHandler {
         return attachments
     }
 
-    // Returns base64 image data guaranteed to fit within `budget` UTF-8 bytes, downscaling
-    // and re-encoding as JPEG as needed. Returns nil if it couldn't be brought under budget.
+    /// Returns base64 image data guaranteed to fit within `budget` UTF-8 bytes, downscaling
+    /// and re-encoding as JPEG as needed. Returns nil if it couldn't be brought under budget.
+    ///
+    /// Small files (≤ ``downscaleThresholdBytes``) keep their original format if they fit;
+    /// otherwise every combination of ``thumbnailMaxDimensions`` × ``jpegQualities`` is tried in
+    /// order until one fits.
     private static func attachmentPayload(for rawData: Data, fileExtension: String, budget: Int) -> (base64: String, mimeType: String)? {
         guard budget > 0 else { return nil }
         if rawData.count <= downscaleThresholdBytes {
@@ -465,6 +565,8 @@ enum NotesToolHandler {
         return nil
     }
 
+    /// Creates an orientation-corrected thumbnail no larger than `maxDimension` on its longest edge
+    /// and encodes it as JPEG at `quality`; `nil` if the data can't be decoded or encoded.
     private static func downscaledJPEGData(from data: Data, maxDimension: CGFloat, quality: CGFloat) -> Data? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let thumbnailOptions: [CFString: Any] = [
@@ -480,6 +582,7 @@ enum NotesToolHandler {
         return mutableData as Data
     }
 
+    /// Maps a file extension to its image MIME type (`application/octet-stream` if unknown).
     private static func imageMimeType(forExtension ext: String) -> String {
         switch ext.lowercased() {
         case "png": return "image/png"

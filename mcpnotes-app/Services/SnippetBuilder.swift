@@ -3,18 +3,33 @@ import Foundation
 /// Builds a highlighted-context snippet around a search match inside a note's body.
 ///
 /// Pure string logic (no SwiftUI dependency) so it can run wherever a note's full body is
-/// transiently available — e.g. `NoteStore.searchNoteBodies`, where body is read from disk
-/// one note at a time and discarded right after this call.
+/// transiently available — e.g. ``NoteStore/searchNoteBodies(query:in:)``, where body is
+/// read from disk one note at a time and discarded right after this call. The resulting
+/// ``Match`` is handed to `NoteListItemView`, which renders it with the match bolded, so the
+/// sidebar row never needs the body itself. Shared by macOS and iOS; stateless.
 public struct SnippetBuilder {
+    /// A snippet split into three parts so the UI can emphasize the matched text.
     public struct Match: Sendable {
+        /// Context preceding the match; prefixed with `…` when text was cut off at the start.
         public let before: String
+        /// The matched text, in its original casing (not the query's casing).
         public let match: String
+        /// Context following the match; suffixed with `…` when text was cut off at the end.
         public let after: String
     }
 
     /// Strips markdown from `text`, locates the first case-insensitive occurrence of `query`,
     /// and returns up to ~120 stripped characters of context around it (±40 chars before the
     /// match). Returns `nil` if `query` doesn't occur in the stripped text.
+    ///
+    /// The stripped text is flattened to a single line (lines trimmed, empty lines dropped,
+    /// joined with spaces) before searching, the same normalization as
+    /// ``NoteMetadata/makePreview(from:maxLength:)``.
+    ///
+    /// - Parameters:
+    ///   - text: Raw Markdown body.
+    ///   - query: Search string; an empty query always returns `nil`.
+    /// - Returns: The snippet split around the first match, or `nil` if there is none.
     public static func match(in text: String, query: String) -> Match? {
         guard !query.isEmpty else { return nil }
         let stripped = MarkdownPatterns.stripMarkdown(text)

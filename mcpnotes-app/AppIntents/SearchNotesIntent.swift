@@ -1,25 +1,37 @@
 import AppIntents
 import Foundation
 
-/// Lets Siri/Shortcuts search notes without opening the app. Matches title/body/tags the same
-/// way `mcpnotes-server`'s `search_notes` tool and iOS's in-app search do (no RAG/semantic
-/// ranking — that requires `NoteIndexer`, which is macOS-only and lives in-process in the app).
+/// Lets Siri/Shortcuts search notes without opening the app.
+///
+/// Matches title/body/tags the same way `mcpnotes-server`'s `search_notes` tool and iOS's
+/// in-app search do (no RAG/semantic ranking — that requires ``NoteIndexer``, which is
+/// macOS-only and lives in-process in the app). Reads every note via its own ``FileService``
+/// (``FileService/loadAllNotes()``). Available on macOS and iOS.
 struct SearchNotesIntent: AppIntent {
+    /// Action name shown in Shortcuts.
     static var title: LocalizedStringResource = "Search Notes"
+    /// Action description shown in Shortcuts.
     static var description = IntentDescription("Searches note titles, content, and tags in MCP Notes.")
 
+    /// The search text (trimmed; case-insensitive substring match).
     @Parameter(title: "Search Text")
     var query: String
 
+    /// Restricts results to bookmarked notes.
     @Parameter(title: "Only Bookmarked", default: false)
     var onlyBookmarked: Bool
 
+    /// "Search notes for <query>" with ``onlyBookmarked`` as an expandable extra parameter.
     static var parameterSummary: some ParameterSummary {
         Summary("Search notes for \(\.$query)") {
             \.$onlyBookmarked
         }
     }
 
+    /// Returns up to 10 notes whose filename, body or any tag contains the query, sorted by filename.
+    ///
+    /// - Returns: Matching notes as ``NoteEntity`` values plus a dialog listing their titles.
+    /// - Throws: A `needsValueError` if the query is empty, or file I/O errors.
     func perform() async throws -> some IntentResult & ReturnsValue<[NoteEntity]> & ProvidesDialog {
         let lowercased = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lowercased.isEmpty else {

@@ -42,6 +42,16 @@ xcrun devicectl device install app --device <device-id> "$APP_PATH"
 xcrun devicectl device process launch --device <device-id> mcp-notes
 ```
 
+## Documentation (DocC)
+
+The DocC catalog lives at `mcpnotes-app/mcpnotes-app.docc/`: a landing page with every type grouped by subsystem, plus articles (`ArchitectureOverview`, `WorkingInThisCodebase`, `NoteLifecycleAndDataFlow`, `NoteFileFormatAndStorage`, `SearchAndSemanticIndexing`, `MarkdownEditor`, `PlatformSupport`, `MCPServerAndEmbeddingsService`, `AppIntentsAndShortcuts`, `Testing`, `KnownGapsAndDiscrepancies`). Every type has `///` docs covering its role, owner, isolation, platform and invariants. Server and XPC-service sources are documented inline too.
+
+- Read `WorkingInThisCodebase.md` and `KnownGapsAndDiscrepancies.md` before changing code. Where they disagree with this file, they describe the code as it was verified in December 2026.
+- When you change behavior, update the affected `///` comments and article. When you fix an item in `KnownGapsAndDiscrepancies.md`, remove it from the list.
+- Only link symbols that exist in the `mcpnotes_app` module with double backticks (` ``NoteStore`` `). Use single backticks for private members and for symbols from other targets; otherwise DocC reports unresolved links.
+- Build and check for warnings (0 expected):
+  `xcodebuild docbuild -project mcpnotes-mac.xcodeproj -scheme mcpnotes-app -destination 'platform=macOS,arch=arm64'`. In Xcode: Product → Build Documentation (⌃⇧⌘D).
+
 ## Architecture
 
 MVVM with strict layer separation: **Views → ViewModels → Models/Services**. No reverse dependencies.

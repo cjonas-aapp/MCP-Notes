@@ -1,38 +1,98 @@
 import SpriteKit
 
+/// SpriteKit scene that renders and animates the wikilink graph as a force-directed layout.
+///
+/// Hosted by ``GraphSKView`` inside ``WikilinkGraphView`` (**macOS-only**). Each note is a node
+/// (gray dot + filename label); each wikilink is a straight white edge between two dots.
+///
+/// ## Simulation
+/// A simple damped, semi-implicit Euler force simulation runs in ``update(_:)`` once per frame while
+/// the "temperature" `simAlpha` is above 0.005. Per frame:
+/// 1. **Repulsion** (O(n²), every node pair): Coulomb-like force `repulsion / d²` pushing nodes
+///    apart (`d²` clamped to ≥ 1 to avoid blow-ups when nodes overlap).
+/// 2. **Springs** (every edge): Hooke's law `springK · (d − springRest)` pulling linked nodes
+///    toward a rest length of `springRest` points (pushing apart if closer).
+/// 3. **Center gravity**: `centerK · (center − position)` toward the scene center, keeping
+///    disconnected components from drifting away.
+/// 4. **Integration**: `velocity = (velocity + force · simAlpha) · damping`, then
+///    `position += velocity`, skipping pinned (dragged) nodes.
+/// 5. **Cooling**: `simAlpha *= 0.992`, so a fresh layout (`simAlpha = 1`) settles after roughly
+///    660 frames (~11 s at 60 fps) and then stops costing CPU. Dragging a node re-heats it to at
+///    least 0.1.
+///
+/// ## Interaction
+/// Pan on a node drags (pins) it; pan on empty space moves the camera. Click selects the nearest
+/// node within 40 screen points (or deselects) via ``onTap``. Scroll wheel zooms around the
+/// cursor (camera scale 0.125…8). Labels fade out when zoomed out (scale ≥ 1.25) and nodes
+/// without any edge fade out at scale ≥ 2.0.
+///
+/// ## Selection effects
+/// The node matching ``selectedID`` turns white with a breathing glow and expanding rings, its
+/// edges pulse and carry particles flowing toward its neighbors, and only its and its
+/// neighbors' labels stay visible. With nothing selected, a random node "flickers" every 4 s.
+///
+/// Sprite children are looked up by name: `"glow"`, `"ring0"`…`"ring2"`, `"dot"`, `"lbl"`.
 final class GraphSKScene: SKScene {
 
+    /// Repulsion strength between every pair of nodes (force = `repulsion / d²`).
     private let repulsion: Double = 8000
+    /// Rest length (scene points) of an edge spring.
     private let springRest: Double = 180
+    /// Spring stiffness for edges (force = `springK · (d − springRest)`).
     private let springK: Double = 0.02
+    /// Strength of the pull toward the scene center (force = `centerK · offset`).
     private let centerK: Double = 0.02
+    /// Per-frame velocity retention factor (friction); 0.78 keeps 78 % of the velocity.
     private let damping: Double = 0.78
 
+    /// Physics state of one note in the simulation.
     private struct SimNode {
+        /// The note's id (``NoteMetadata/id``).
         let id: UUID
+        /// Displacement applied per frame, in scene points.
         var velocity: CGPoint = .zero
+        /// `true` while the user drags the node; pinned nodes ignore forces.
         var isPinned: Bool = false
+        /// Root sprite; its `position` is the node's simulated position.
         var sprite: SKNode?
     }
 
+    /// All nodes, in the order of the notes passed to ``load(notes:rawEdges:)``. Edge endpoints
+    /// and other index-based state refer to positions in this array.
     private var simNodes: [SimNode] = []
+    /// Edges as index pairs into ``simNodes`` (direction = link source → target).
     private var edges: [(from: Int, to: Int)] = []
+    /// Simulation "temperature": scales forces each frame and decays by 0.992 per frame.
+    /// The simulation is idle when it drops to ≤ 0.005.
     private var simAlpha: Double = 0
+    /// One line shape per entry in ``edges`` (same index); paths are rebuilt every simulated frame.
     private var edgeNodes: [SKShapeNode] = []
+    /// Particle dots currently animating along each edge (same index as ``edges``); only
+    /// non-empty for edges touching the selected node.
     private var edgeParticles: [[SKShapeNode]] = []
+    /// Camera used for panning and zooming; its scale is the zoom level (larger = zoomed out).
     private let cam = SKCameraNode()
 
+    /// The highlighted note, kept in sync with ``NoteStore/selectedNoteID`` by the representable.
+    /// Setting a different value updates highlight, edge animations and label visibility.
     var selectedID: UUID? { didSet { guard oldValue != selectedID else { return }; syncSelection(oldID: oldValue) } }
+    /// Called on click with the nearest node's id, or `nil` when clicking empty space.
     var onTap: ((UUID?) -> Void)?
 
+    /// Index of the node being dragged, or `nil` while panning the camera.
     private var dragNodeIndex: Int?
+    /// Camera position at the start of a camera pan.
     private var cameraAnchor: CGPoint = .zero
+    /// Whether labels are shown at the current zoom level (camera scale < 1.25).
     private var labelsVisible: Bool = true
+    /// Indices of nodes with no edges at all.
     private var isolatedIndices: Set<Int> = []
+    /// Whether isolated nodes are shown at the current zoom level (camera scale < 2.0).
     private var isolatedDotsVisible: Bool = true
 
     // MARK: Lifecycle
 
+    /// Sets a bottom-left anchor point, installs the camera (once) and centers it.
     override func didMove(to view: SKView) {
         anchorPoint = .zero
 
@@ -44,12 +104,15 @@ final class GraphSKScene: SKScene {
         cam.position = CGPoint(x: size.width / 2, y: size.height / 2)
     }
 
+    /// Re-centers the camera when the window (and thus the `.resizeFill` scene) is resized.
     override func didChangeSize(_ oldSize: CGSize) {
         cam.position = CGPoint(x: size.width / 2, y: size.height / 2)
     }
 
     // MARK: Data
 
+    /// Removes all nodes, edges and particles and stops the simulation and idle flicker.
+    /// Called synchronously before an asynchronous reload so stale content disappears at once.
     func clearImmediate() {
         stopIdleFlicker()
         simNodes.forEach { $0.sprite?.removeFromParent() }
@@ -64,6 +127,16 @@ final class GraphSKScene: SKScene {
         isolatedDotsVisible = true
     }
 
+    /// Replaces the graph with the given notes and links and restarts the simulation.
+    ///
+    /// Nodes start on a jittered grid (±30 % of a cell) sized to the scene's aspect ratio, with
+    /// dots fading in over 2 s and labels over 3 s. Edges whose endpoints aren't both in `notes`
+    /// are dropped. Sets `simAlpha` to 1, resets the camera to the center at scale 3
+    /// (zoomed out), and re-applies selection and zoom-dependent visibility. Also unpauses
+    /// the scene and its view.
+    /// - Parameters:
+    ///   - notes: All notes to show as nodes.
+    ///   - rawEdges: Wikilinks as (source note id, target note id) pairs.
     func load(notes: [NoteMetadata], rawEdges: [(source: UUID, target: UUID)]) {
         isPaused = false
         view?.isPaused = false
@@ -129,6 +202,8 @@ final class GraphSKScene: SKScene {
         syncLabelScale()
     }
 
+    /// Shortens a label to at most `limit` characters, preferring to cut at the last space,
+    /// and appends "…".
     private func truncated(_ text: String, limit: Int = 30) -> String {
         guard text.count > limit else { return text }
         let prefix = text.prefix(limit)
@@ -138,6 +213,9 @@ final class GraphSKScene: SKScene {
         return String(prefix) + "…"
     }
 
+    /// Builds a node sprite named after the note's UUID, with children (back to front):
+    /// `"glow"` (r 18, hidden), `"ring0"`–`"ring2"` (r 8, hidden; used by ripple/flicker effects),
+    /// `"dot"` (r 6, gray) and `"lbl"` (truncated filename, 13 pt, below the dot).
     private func makeSprite(_ note: NoteMetadata) -> SKNode {
         let root = SKNode()
         root.name = note.id.uuidString
@@ -181,6 +259,7 @@ final class GraphSKScene: SKScene {
         return root
     }
 
+    /// Starts the repeating "idleFlicker" action: every 4 s, ``flickerRandomNode()``.
     private func startIdleFlicker() {
         let seq = SKAction.sequence([
             .wait(forDuration: 4.0),
@@ -189,10 +268,13 @@ final class GraphSKScene: SKScene {
         run(.repeatForever(seq), withKey: "idleFlicker")
     }
 
+    /// Cancels the "idleFlicker" action.
     private func stopIdleFlicker() {
         removeAction(forKey: "idleFlicker")
     }
 
+    /// Ambient effect while nothing is selected: briefly brightens a random node's label for 2 s
+    /// and plays a single glow flash and expanding ring on it. No-op when a node is selected.
     private func flickerRandomNode() {
         guard selectedID == nil, !simNodes.isEmpty,
               let node = simNodes.randomElement(),
@@ -237,6 +319,8 @@ final class GraphSKScene: SKScene {
         }
     }
 
+    /// Selection highlight: a slowly breathing glow plus three rings expanding in a staggered,
+    /// endless loop (1 s apart).
     private func startRipple(on sprite: SKNode) {
         if let glow = sprite.childNode(withName: "glow") {
             glow.removeAllActions()
@@ -266,6 +350,7 @@ final class GraphSKScene: SKScene {
         }
     }
 
+    /// Stops the selection highlight and fades the glow and rings out.
     private func stopRipple(on sprite: SKNode) {
         sprite.childNode(withName: "glow").map {
             $0.removeAllActions(); $0.run(.fadeOut(withDuration: 0.3))
@@ -277,6 +362,11 @@ final class GraphSKScene: SKScene {
         }
     }
 
+    /// Applies ``selectedID`` to every sprite: dot/label colors, ripple start/stop, idle flicker
+    /// (only when nothing is selected), edge animations and label visibility. When isolated
+    /// nodes are hidden by zoom, the selected one is faded in and the previously selected one
+    /// faded back out.
+    /// - Parameter oldID: The previous selection, whose ripple must be stopped; `nil` on load.
     private func syncSelection(oldID: UUID? = nil) {
         for node in simNodes {
             guard let s = node.sprite else { continue }
@@ -320,6 +410,11 @@ final class GraphSKScene: SKScene {
 
     // MARK: Simulation
 
+    /// One simulation step per frame (see the type-level discussion for the force model).
+    ///
+    /// Returns immediately once `simAlpha` has cooled to ≤ 0.005, so a settled graph costs no
+    /// CPU. Otherwise accumulates repulsion, spring and center forces, integrates velocities
+    /// and positions for all unpinned nodes, cools `simAlpha` by 0.992 and redraws the edges.
     override func update(_ currentTime: TimeInterval) {
         guard simAlpha > 0.005 else { simAlpha = 0; return }
 
@@ -370,6 +465,8 @@ final class GraphSKScene: SKScene {
         rebuildEdges()
     }
 
+    /// Recomputes each edge line from its endpoints' current positions, trimmed by the dot
+    /// radius (6) at both ends; hides edges whose endpoints are closer than two radii.
     private func rebuildEdges() {
         let n = simNodes.count
         let r = CGFloat(6)
@@ -392,6 +489,7 @@ final class GraphSKScene: SKScene {
         }
     }
 
+    /// Thickens an edge touching the selected node and pulses its alpha between 0.45 and 0.9.
     private func startEdgePulse(on edge: SKShapeNode) {
         edge.removeAction(forKey: "edgePulse")
         edge.lineWidth = 1.5
@@ -402,12 +500,20 @@ final class GraphSKScene: SKScene {
         edge.run(pulse, withKey: "edgePulse")
     }
 
+    /// Restores an edge to its resting look (1 pt, alpha 0.4).
     private func stopEdgePulse(on edge: SKShapeNode) {
         edge.removeAction(forKey: "edgePulse")
         edge.lineWidth = 1.0
         edge.run(.fadeAlpha(to: 0.4, duration: 0.3), withKey: "edgePulse")
     }
 
+    /// Spawns three evenly staggered particles that travel along an edge in 3.5 s each (fading in
+    /// and out at the ends), following the endpoints' live positions, and briefly enlarge the
+    /// target dot on arrival. Replaces any particles already on that edge.
+    /// - Parameters:
+    ///   - edgeIndex: Index into ``edges``/``edgeParticles``.
+    ///   - fromIdx: Start node (the selected node).
+    ///   - toIdx: End node (the neighbor).
     private func startEdgeParticles(edgeIndex: Int, from fromIdx: Int, to toIdx: Int) {
         guard edgeIndex < edgeParticles.count else { return }
         stopEdgeParticles(edgeIndex: edgeIndex)
@@ -448,6 +554,7 @@ final class GraphSKScene: SKScene {
         }
     }
 
+    /// Short scale bump (1.3×) of a node's dot when a particle arrives.
     private func pulseArrive(on sprite: SKNode) {
         guard let dot = sprite.childNode(withName: "dot") as? SKShapeNode else { return }
         dot.removeAction(forKey: "arrive")
@@ -457,12 +564,15 @@ final class GraphSKScene: SKScene {
         ]), withKey: "arrive")
     }
 
+    /// Removes all particles from one edge.
     private func stopEdgeParticles(edgeIndex: Int) {
         guard edgeIndex < edgeParticles.count else { return }
         edgeParticles[edgeIndex].forEach { $0.removeFromParent() }
         edgeParticles[edgeIndex] = []
     }
 
+    /// Pulses and animates particles on every edge touching the selected node (particles always
+    /// flow away from the selected node, regardless of link direction); resets all other edges.
     private func syncEdgeAnimation() {
         let selIdx = selectedID.flatMap { id in simNodes.firstIndex(where: { $0.id == id }) }
         for (idx, e) in edges.enumerated() {
@@ -481,6 +591,9 @@ final class GraphSKScene: SKScene {
 
     // MARK: Input
 
+    /// Pan gesture target. Starting within 20 screen points of a node drags (pins) that node,
+    /// re-heating the simulation; otherwise the camera is panned. Releasing unpins the node
+    /// and zeroes its velocity.
     @objc func handlePan(_ g: NSPanGestureRecognizer) {
         guard let v = g.view as? SKView else { return }
         let loc = convertPoint(fromView: g.location(in: v))
@@ -508,6 +621,8 @@ final class GraphSKScene: SKScene {
         }
     }
 
+    /// Click gesture target. Reports the nearest node within 40 screen points (or `nil`) through
+    /// ``onTap``; the selection highlight itself follows once the store pushes ``selectedID`` back.
     @objc func handleClick(_ g: NSClickGestureRecognizer) {
         guard let v = g.view as? SKView, g.state == .ended else { return }
         let loc = convertPoint(fromView: g.location(in: v))
@@ -515,6 +630,14 @@ final class GraphSKScene: SKScene {
         onTap?(id)
     }
 
+    /// Zooms the camera around the cursor (the point under the cursor stays fixed).
+    ///
+    /// Scale changes by `1.005^(−scrollingDeltaY)` and is clamped to 0.125…8; label sizing and
+    /// zoom-dependent visibility are updated afterwards. Called from the representable's local
+    /// scroll-wheel event monitor.
+    /// - Parameters:
+    ///   - event: The scroll-wheel event.
+    ///   - view: The hosting view, used to convert the cursor location into scene coordinates.
     func handleScroll(event: NSEvent, in view: SKView) {
         let factor = pow(1.005, -event.scrollingDeltaY)
         let newScale = max(0.125, min(8.0, cam.xScale * factor))
@@ -528,6 +651,10 @@ final class GraphSKScene: SKScene {
         syncLabelScale()
     }
 
+    /// Scales labels with the camera so they keep a constant on-screen size, and applies the
+    /// zoom thresholds: labels fade out at camera scale ≥ 1.25 (unless a node is selected, in
+    /// which case ``syncLabelVisibility()`` governs them) and isolated nodes fade out at
+    /// scale ≥ 2.0 (except the selected one).
     private func syncLabelScale() {
         let s = cam.xScale
         let shouldShow = s < 1.25
@@ -557,6 +684,7 @@ final class GraphSKScene: SKScene {
         }
     }
 
+    /// Indices of all nodes linked to `idx` in either direction.
     private func neighborIndices(of idx: Int) -> Set<Int> {
         var result = Set<Int>()
         for e in edges {
@@ -566,6 +694,8 @@ final class GraphSKScene: SKScene {
         return result
     }
 
+    /// With a selection: shows only the labels of the selected node and its neighbors.
+    /// Without: shows or hides all labels according to the zoom level (``labelsVisible``).
     private func syncLabelVisibility() {
         if let selIdx = simNodes.firstIndex(where: { $0.id == selectedID }) {
             let visible = neighborIndices(of: selIdx).union([selIdx])
@@ -586,6 +716,12 @@ final class GraphSKScene: SKScene {
 
     // MARK: Helpers
 
+    /// Hit-tests nodes by distance rather than sprite bounds.
+    /// - Parameters:
+    ///   - point: Location in scene coordinates.
+    ///   - screenRadius: Maximum distance in screen points (converted to scene units via the
+    ///     camera scale, so hit targets stay the same size on screen at any zoom).
+    /// - Returns: Index into ``simNodes`` of the closest node within the radius, or `nil`.
     private func nearestIndex(to point: CGPoint, screenRadius: CGFloat) -> Int? {
         let worldRadius = screenRadius * cam.xScale
         var best: (Int, CGFloat)?
@@ -597,12 +733,15 @@ final class GraphSKScene: SKScene {
         return best?.0
     }
 
+    /// Moves node `i` to `point`, excludes it from integration, and re-heats the simulation to
+    /// at least `simAlpha = 0.1` so the rest of the graph reacts to the drag.
     private func pinNode(_ i: Int, to point: CGPoint) {
         simNodes[i].sprite?.position = point
         simNodes[i].isPinned = true
         simAlpha = max(simAlpha, 0.1)
     }
 
+    /// Releases a dragged node back into the simulation with zero velocity.
     private func unpinNode(_ i: Int) {
         simNodes[i].isPinned = false
         simNodes[i].velocity = .zero
